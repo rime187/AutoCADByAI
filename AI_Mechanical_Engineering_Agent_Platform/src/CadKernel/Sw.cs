@@ -878,14 +878,87 @@ namespace CadKernel
             sm.AddToDB = true;
         }
 
+        Sk(ModelDoc2 m, Face2 face)
+        {
+            if (face == null) throw new ArgumentNullException(nameof(face));
+            var surf = (Surface)face.GetSurface();
+            if (surf == null || !surf.IsPlane()) throw new ArgumentException("仅支持在平面实体面上创建草图", nameof(face));
+            M = m; pl = -1; sm = m.SketchManager;
+            m.ClearSelection2(true);
+            if (!((Entity)face).Select4(false, null)) throw new Exception("选不中实体平面");
+            sm.InsertSketch(true);
+            if (sm.ActiveSketch == null) throw new Exception("无法在实体平面上进入草图");
+            sm.AddToDB = true;
+        }
+
+        Sk(ModelDoc2 m, Feature refPlane)
+        {
+            if (refPlane == null) throw new ArgumentNullException(nameof(refPlane));
+            M = m; pl = -1; sm = m.SketchManager;
+            m.ClearSelection2(true);
+            if (!refPlane.Select2(false, 0)) throw new Exception("选不中基准面 " + refPlane.Name);
+            sm.InsertSketch(true);
+            if (sm.ActiveSketch == null) throw new Exception("无法在基准面上进入草图: " + refPlane.Name);
+            sm.AddToDB = true;
+        }
+
         /// <summary>在已有草图 (当初由 XY/XZ/YZ 建出, plane 为 0/1/2) 中继续画, 坐标换算相同; 画完 Close() 退出 (随之重建)</summary>
         public static Sk Edit(ModelDoc2 m, Feature sketch, int plane) { return new Sk(m, plane, sketch); }
+
+        /// <summary>在任意实体平面上新建草图 (局部草图坐标 u,v 单位 mm; 亦可用 ToSketchMm / Circ3D / Line3D 按全局 3D 坐标绘制)</summary>
+        public static Sk OnFace(ModelDoc2 m, Face2 face) { return new Sk(m, face); }
+
+        /// <summary>在任意已有基准面特征上新建草图 (局部草图坐标 u,v 单位 mm)</summary>
+        public static Sk OnPlane(ModelDoc2 m, Feature refPlane) { return new Sk(m, refPlane); }
+
+        /// <summary>切换为受约束草图模式 (AddToDB = false, 允许几何关系与驱动尺寸求解)</summary>
+        public Sk Constrained() { sm.AddToDB = false; return this; }
+
+        /// <summary>将模型 3D 坐标 (mm) 投影转换为当前活动草图的局部 (u, v) 坐标 (mm)</summary>
+        public double[] ToSketchMm(double xMm, double yMm, double zMm)
+        {
+            var sk = sm.ActiveSketch as Sketch;
+            if (sk == null) throw new InvalidOperationException("当前不在草图编辑状态");
+            var xf = sk.ModelToSketchTransform;
+            if (xf == null) throw new InvalidOperationException("无法获取 ModelToSketchTransform");
+            double[] p = Geom.XfPoint((double[])xf.ArrayData, new[] { xMm * K, yMm * K, zMm * K });
+            return new[] { p[0] / K, p[1] / K };
+        }
+
+        /// <summary>按模型 3D 坐标 (mm) 在当前草图面上画直线 (自动通过 ModelToSketchTransform 映射)</summary>
+        public Sk Line3D(double x1, double y1, double z1, double x2, double y2, double z2)
+        {
+            double[] a = ToSketchMm(x1, y1, z1), b = ToSketchMm(x2, y2, z2);
+            sm.CreateLine(a[0] * K, a[1] * K, 0, b[0] * K, b[1] * K, 0);
+            return this;
+        }
+
+        /// <summary>按模型 3D 坐标 (mm) 在当前草图面上画圆 (自动通过 ModelToSketchTransform 映射)</summary>
+        public Sk Circ3D(double cxMm, double cyMm, double czMm, double dMm)
+        {
+            double[] c = ToSketchMm(cxMm, cyMm, czMm);
+            sm.CreateCircleByRadius(c[0] * K, c[1] * K, 0, dMm / 2 * K);
+            return this;
+        }
 
         public void Close()
         {
             sm.AddToDB = false;
             sm.InsertSketch(true);
             M.ClearSelection2(true);
+        }
+
+        /// <summary>结束草图编辑但不创建拉伸/切除, 返回草图特征 (供 Sweep / Loft 等多草图特征使用)</summary>
+        public Feature FinishSketch(string name = null)
+        {
+            sm.AddToDB = false;
+            var active = sm.ActiveSketch as Feature;
+            sm.InsertSketch(true);
+            M.ClearSelection2(true);
+            Feature sk = active ?? Sw.LastFeature(M);
+            if (sk == null || sk.GetTypeName2() != "ProfileFeature") throw new Exception("草图未创建");
+            if (!string.IsNullOrEmpty(name)) sk.Name = name;
+            return sk;
         }
 
         public static Sk XY(ModelDoc2 m, double z = 0) { return new Sk(m, 0, z); }
@@ -922,7 +995,7 @@ namespace CadKernel
         public Sk Arc(double uc, double vc, double u1, double v1, double u2, double v2)
         {
             // YZ/XZ 面局部坐标有一轴取反 -> 旋向反转
-            short dir = (short)(pl == 0 ? 1 : -1);
+            short dir = (short)(pl <= 0 ? 1 : -1);
             sm.CreateArc(LX(uc, vc), LY(uc, vc), 0, LX(u1, v1), LY(u1, v1), 0, LX(u2, v2), LY(u2, v2), 0, dir);
             return this;
         }
@@ -931,7 +1004,7 @@ namespace CadKernel
         public Sk ArcDir(double uc, double vc, double u1, double v1, double u2, double v2, int dir)
         {
             // YZ/XZ 面局部坐标有一轴取反 -> 旋向反转 (与 Arc 相同的标定)
-            short d = (short)(pl == 0 ? dir : -dir);
+            short d = (short)(pl <= 0 ? dir : -dir);
             sm.CreateArc(LX(uc, vc), LY(uc, vc), 0, LX(u1, v1), LY(u1, v1), 0, LX(u2, v2), LY(u2, v2), 0, d);
             return this;
         }
@@ -993,13 +1066,7 @@ namespace CadKernel
 
         void End()
         {
-            sm.AddToDB = false;
-            // 退出前先取当前草图: 钣金零件的特征树末尾总是"平板型式", 新草图不是最后一个特征 (实测 2026-10-14)
-            var active = sm.ActiveSketch as Feature;
-            sm.InsertSketch(true);
-            M.ClearSelection2(true);
-            Feature sk = active ?? Sw.LastFeature(M);
-            if (sk == null || sk.GetTypeName2() != "ProfileFeature") throw new Exception("草图未创建");
+            Feature sk = FinishSketch();
             sk.Select2(false, 0);
         }
 

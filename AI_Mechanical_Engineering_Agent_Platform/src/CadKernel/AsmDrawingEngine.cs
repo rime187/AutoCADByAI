@@ -328,14 +328,31 @@ namespace CadKernel
             return new[] { x0, y0, x1, y1 };
         }
 
-        static bool Place(View v, double? x, double? y)
+        static bool Place(View v, double? x, double? y, double sheetW = 0, double sheetH = 0)
         {
             if (v == null) return false;
             double[] p = (double[])v.Position;
             double nx = x ?? p[0], ny = y ?? p[1];
             if (Math.Abs(p[0] - nx) < 0.02 && Math.Abs(p[1] - ny) < 0.02) return false;
+            double dx = nx - p[0], dy = ny - p[1];
             Sw.Log(string.Format("   ! 视图 {0} 位置 ({1:F3},{2:F3}) 偏离请求 ({3:F3},{4:F3}), 已改回", v.Name, p[0], p[1], nx, ny));
             v.Position = new[] { nx, ny };
+            if (sheetW > 0 && sheetH > 0)
+            {
+                // 视图偏离后改回时, SolidWorks 会连带把附着尺寸按改回位移拖出图框 → 仅将因此越界且还原后在框内的尺寸拉回
+                foreach (object ao in (object[])v.GetAnnotations() ?? new object[0])
+                {
+                    var an = ao as Annotation;
+                    if (an == null || an.GetType() != (int)swAnnotationType_e.swDisplayDimension) continue;
+                    double[] pos = an.GetPosition() as double[];
+                    if (pos == null || pos.Length < 2) continue;
+                    bool outOfFrame = pos[0] < 0.025 || pos[0] > sheetW - 0.010 || pos[1] < 0.008 || pos[1] > sheetH - 0.008;
+                    if (!outOfFrame) continue;
+                    double rx = pos[0] - dx, ry = pos[1] - dy;
+                    if (rx >= 0.025 && rx <= sheetW - 0.010 && ry >= 0.008 && ry <= sheetH - 0.008)
+                        an.SetPosition2(rx, ry, pos.Length > 2 ? pos[2] : 0);
+                }
+            }
             return true;
         }
 

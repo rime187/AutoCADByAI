@@ -68,6 +68,8 @@ namespace CadKernel
         public string Table = "";
         /// <summary>回转体零件图只标注这些直径 ("16;31", mm); 空 = 剖视图中全部对称直径。齿轮等非回转特征会投影出伪直径</summary>
         public string Dias = "";
+        /// <summary>结构化出图规范 (优先于旧字符串字段, 序列化写入 _DRW_META, 支持 ExtraDims 台阶/凸台尺寸提示)</summary>
+        public DrawingSpec Drawing;
 
         public string KindCn
         {
@@ -268,10 +270,12 @@ namespace CadKernel
                 Sw.Prop(m, "下料", p.Blank); Sw.Prop(m, "表面处理", p.Surface); Sw.Prop(m, "品牌", p.Brand);
                 Sw.Prop(m, "备注", p.Remark); Sw.Prop(m, "版本", Version); Sw.Prop(m, "设计日期", Date);
                 Sw.Prop(m, "项目", ProjectName);
-                Sw.Prop(m, "_DRW", p.Kind == Kind.Make ? p.DrwType : "none");
-                Sw.Prop(m, "_FITS", p.Fits); Sw.Prop(m, "_NOTES", p.Notes); Sw.Prop(m, "_TAPS", p.Taps);
-                Sw.Prop(m, "_DXF", p.Dxf ? p.DxfNormal : "");
-                Sw.Prop(m, "_RA", p.Ra); Sw.Prop(m, "_TABLE", p.Table); Sw.Prop(m, "_DIAS", p.Dias);
+                var drwSpec = DrawingSpec.Resolve(p);
+                Sw.Prop(m, DrawingSpec.PropName, drwSpec.ToJson());
+                Sw.Prop(m, "_DRW", drwSpec.Type ?? "");
+                Sw.Prop(m, "_FITS", drwSpec.FitsLegacy()); Sw.Prop(m, "_NOTES", drwSpec.NotesLegacy()); Sw.Prop(m, "_TAPS", drwSpec.TapsLegacy());
+                Sw.Prop(m, "_DXF", drwSpec.DxfNormal ?? "");
+                Sw.Prop(m, "_RA", drwSpec.Ra ?? ""); Sw.Prop(m, "_TABLE", drwSpec.TableLegacy()); Sw.Prop(m, "_DIAS", drwSpec.DiasLegacy());
 
                 string path = Sw.Save(m, FileOf(p));
                 double[] b = Sw.PartBox(m);

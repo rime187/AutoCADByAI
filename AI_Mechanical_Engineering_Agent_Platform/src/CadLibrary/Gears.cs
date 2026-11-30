@@ -62,11 +62,16 @@ namespace CadLibrary
         static GearSeg Arc(double[] c, double[] a, double[] b, int dir) { return new GearSeg { Kind = 'A', C = c, P1 = a, P2 = b, Dir = dir }; }
         static GearSeg Spline(List<double[]> pts) { return new GearSeg { Kind = 'S', Pts = pts }; }
 
-        /// <summary>外齿轮完整闭合齿廓。齿中心位于 phase + k·2π/z</summary>
+        /// <summary>外齿轮完整闭合齿廓。齿中心位于 phase + k·2π/z。
+        /// 当 rf &lt; rb 且名义过渡圆角使切点半径 t ≥ rb (如 α=20° 时的 z=30~41) 时, 自动采用与齿根圆和基圆渐开线起点双相切的
+        /// 最大几何容许圆角半径 rhoEff = (rb² - rf²) / (2·rf) (并受齿槽半角约束), 消除中齿数死区; 其余分支保持与原 Python 基准逐段一致。</summary>
         public static List<GearSeg> External(int z, double m, out GearInfo info, double alpha = Alpha20, double backlash = 0.10,
                                             double ha = 1.0, double hf = 1.25, double rho = 0.38, double phase = 0.0)
         {
+            if (z < 6) throw new ArgumentOutOfRangeException(nameof(z), "外齿轮齿数须 ≥ 6");
+            if (!(m > 0)) throw new ArgumentOutOfRangeException(nameof(m), "模数须大于 0");
             double r = m * z / 2, rb = r * Math.Cos(alpha), ra = r + ha * m, rf = r - hf * m;
+            if (rf <= 0) throw new ArgumentException("齿根圆半径非正");
             double psi = (Math.PI * m / 2 - backlash / 2) / (2 * r);
             double pitch = 2 * Math.PI / z;
             rho = rho * m;
@@ -77,32 +82,75 @@ namespace CadLibrary
                 if (rf < rb)
                 {
                     double t = Math.Sqrt((rf + rho) * (rf + rho) - rho * rho);   // 圆角与径向线切点半径
-                    if (!(t < rb)) throw new ArgumentException("齿根圆角与基圆冲突 (t ≥ rb)");
                     double bR = HalfAngle(rb, rb, psi, alpha);
                     double thR = th - bR, thL = th + bR;
-                    // 右侧圆角 (位于齿槽内, 顺时针绕圆心)
-                    double[] u = { Math.Cos(thR), Math.Sin(thR) }, n_ = { Math.Sin(thR), -Math.Cos(thR) };
-                    double[] c = { t * u[0] + rho * n_[0], t * u[1] + rho * n_[1] };
-                    double[] T1 = { t * u[0], t * u[1] };
-                    double s = rf / (rf + rho);
-                    double[] T0 = { c[0] * s, c[1] * s };
-                    // 左侧圆角
-                    double[] uL = { Math.Cos(thL), Math.Sin(thL) }, nL = { -Math.Sin(thL), Math.Cos(thL) };
-                    double[] cL = { t * uL[0] + rho * nL[0], t * uL[1] + rho * nL[1] };
-                    double[] T1L = { t * uL[0], t * uL[1] };
-                    double[] T0L = { cL[0] * s, cL[1] * s };
-                    segs.Add(Arc(c, T0, T1, -1));
-                    segs.Add(Line(T1, Polar(rb, thR)));
-                    segs.Add(Spline(InvolutePts(rb, rb, ra, th, -1, psi, alpha)));
-                    segs.Add(Arc(new double[] { 0, 0 }, Polar(ra, th - HalfAngle(ra, rb, psi, alpha)), Polar(ra, th + HalfAngle(ra, rb, psi, alpha)), 1));
-                    segs.Add(Spline(InvolutePts(rb, ra, rb, th, +1, psi, alpha)));
-                    segs.Add(Line(Polar(rb, thL), T1L));
-                    segs.Add(Arc(cL, T1L, T0L, -1));
-                    // 齿根圆弧连到下一个齿的右侧圆角起点
-                    double[] un = { Math.Cos(thNext - bR), Math.Sin(thNext - bR) }, nn = { Math.Sin(thNext - bR), -Math.Cos(thNext - bR) };
-                    double[] cn = { t * un[0] + rho * nn[0], t * un[1] + rho * nn[1] };
-                    double[] T0n = { cn[0] * s, cn[1] * s };
-                    segs.Add(Arc(new double[] { 0, 0 }, T0L, T0n, 1));
+                    if (t < rb)
+                    {
+                        // 原始已标定分支 (如 z=18, 27): 保持与原 Python 参考逐段 bit-exact 一致
+                        double[] u = { Math.Cos(thR), Math.Sin(thR) }, n_ = { Math.Sin(thR), -Math.Cos(thR) };
+                        double[] c = { t * u[0] + rho * n_[0], t * u[1] + rho * n_[1] };
+                        double[] T1 = { t * u[0], t * u[1] };
+                        double s = rf / (rf + rho);
+                        double[] T0 = { c[0] * s, c[1] * s };
+                        double[] uL = { Math.Cos(thL), Math.Sin(thL) }, nL = { -Math.Sin(thL), Math.Cos(thL) };
+                        double[] cL = { t * uL[0] + rho * nL[0], t * uL[1] + rho * nL[1] };
+                        double[] T1L = { t * uL[0], t * uL[1] };
+                        double[] T0L = { cL[0] * s, cL[1] * s };
+                        segs.Add(Arc(c, T0, T1, -1));
+                        segs.Add(Line(T1, Polar(rb, thR)));
+                        segs.Add(Spline(InvolutePts(rb, rb, ra, th, -1, psi, alpha)));
+                        segs.Add(Arc(new double[] { 0, 0 }, Polar(ra, th - HalfAngle(ra, rb, psi, alpha)), Polar(ra, th + HalfAngle(ra, rb, psi, alpha)), 1));
+                        segs.Add(Spline(InvolutePts(rb, ra, rb, th, +1, psi, alpha)));
+                        segs.Add(Line(Polar(rb, thL), T1L));
+                        segs.Add(Arc(cL, T1L, T0L, -1));
+                        double[] un = { Math.Cos(thNext - bR), Math.Sin(thNext - bR) }, nn = { Math.Sin(thNext - bR), -Math.Cos(thNext - bR) };
+                        double[] cn = { t * un[0] + rho * nn[0], t * un[1] + rho * nn[1] };
+                        double[] T0n = { cn[0] * s, cn[1] * s };
+                        segs.Add(Arc(new double[] { 0, 0 }, T0L, T0n, 1));
+                    }
+                    else
+                    {
+                        // rf < rb 且 t >= rb (如 α=20° 的 z=30~41): 取与齿根圆 rf 及基圆渐开线起点 rb 同时 C¹ 相切的受限圆角
+                        double spaceHalf = pitch / 2 - bR;
+                        double rhoMax = (rb * rb - rf * rf) / (2 * rf);
+                        double rhoSpace = spaceHalf > 1e-6 ? rb * Math.Tan(spaceHalf * 0.90) : 0;
+                        double rhoEff = Math.Min(rhoMax, rhoSpace);
+                        if (rhoEff < 1e-4 * m)
+                        {
+                            // rf 与 rb 几乎重合: 短径向线段直接连接至基圆渐开线起点, 避免退化微圆弧
+                            double[] pR = Polar(rf, thR), pL = Polar(rf, thL), pRn = Polar(rf, thNext - bR);
+                            if (rb - rf > 1e-6 * m) segs.Add(Line(pR, Polar(rb, thR)));
+                            segs.Add(Spline(InvolutePts(rb, rb, ra, th, -1, psi, alpha)));
+                            segs.Add(Arc(new double[] { 0, 0 }, Polar(ra, th - HalfAngle(ra, rb, psi, alpha)), Polar(ra, th + HalfAngle(ra, rb, psi, alpha)), 1));
+                            segs.Add(Spline(InvolutePts(rb, ra, rb, th, +1, psi, alpha)));
+                            if (rb - rf > 1e-6 * m) segs.Add(Line(Polar(rb, thL), pL));
+                            segs.Add(Arc(new double[] { 0, 0 }, pL, pRn, 1));
+                        }
+                        else
+                        {
+                            double tEff = Math.Min(rb, Math.Sqrt((rf + rhoEff) * (rf + rhoEff) - rhoEff * rhoEff));
+                            double s = rf / (rf + rhoEff);
+                            double[] u = { Math.Cos(thR), Math.Sin(thR) }, n_ = { Math.Sin(thR), -Math.Cos(thR) };
+                            double[] c = { tEff * u[0] + rhoEff * n_[0], tEff * u[1] + rhoEff * n_[1] };
+                            double[] T1 = { tEff * u[0], tEff * u[1] };
+                            double[] T0 = { c[0] * s, c[1] * s };
+                            double[] uL = { Math.Cos(thL), Math.Sin(thL) }, nL = { -Math.Sin(thL), Math.Cos(thL) };
+                            double[] cL = { tEff * uL[0] + rhoEff * nL[0], tEff * uL[1] + rhoEff * nL[1] };
+                            double[] T1L = { tEff * uL[0], tEff * uL[1] };
+                            double[] T0L = { cL[0] * s, cL[1] * s };
+                            segs.Add(Arc(c, T0, T1, -1));
+                            if (rb - tEff > 1e-5 * m) segs.Add(Line(T1, Polar(rb, thR)));
+                            segs.Add(Spline(InvolutePts(rb, rb, ra, th, -1, psi, alpha)));
+                            segs.Add(Arc(new double[] { 0, 0 }, Polar(ra, th - HalfAngle(ra, rb, psi, alpha)), Polar(ra, th + HalfAngle(ra, rb, psi, alpha)), 1));
+                            segs.Add(Spline(InvolutePts(rb, ra, rb, th, +1, psi, alpha)));
+                            if (rb - tEff > 1e-5 * m) segs.Add(Line(Polar(rb, thL), T1L));
+                            segs.Add(Arc(cL, T1L, T0L, -1));
+                            double[] un = { Math.Cos(thNext - bR), Math.Sin(thNext - bR) }, nn = { Math.Sin(thNext - bR), -Math.Cos(thNext - bR) };
+                            double[] cn = { tEff * un[0] + rhoEff * nn[0], tEff * un[1] + rhoEff * nn[1] };
+                            double[] T0n = { cn[0] * s, cn[1] * s };
+                            segs.Add(Arc(new double[] { 0, 0 }, T0L, T0n, 1));
+                        }
+                    }
                 }
                 else
                 {
@@ -183,13 +231,13 @@ namespace CadLibrary
         }
 
         /// <summary>
-        /// 本齿廓算法的适用性: 齿根圆小于基圆但相差不足以容纳 0.38m 过渡圆角时 (α=20°, hf=1.25: z=30~41), 圆角与基圆处的径向线无法相切, 不能生成。
-        /// 返回 null = 适用; 否则为原因。(原 Python 版本有同样的限制, 以断言报错)
+        /// 本齿廓算法的适用性检查: 含自适应受限齿根过渡圆角 (已消除 α=20° 时 z=30~41 死区)。
+        /// 返回 null = 适用; 否则为不适用原因 (如齿根圆非正或齿数过小)。
         /// </summary>
         public static string ExternalApplicable(int z, double alpha = Alpha20, double hf = 1.25, double rho = 0.38)
         {
             try { GearInfo gi; External(z, 1.0, out gi, alpha, 0, 1.0, hf, rho); return null; }
-            catch (ArgumentException) { return string.Format("z={0}: 齿根过渡圆角与基圆冲突, 本齿廓算法不适用 (α=20° 时请避开 z=30~41, 或改用展成齿根)", z); }
+            catch (Exception e) { return string.Format("z={0}: 齿廓参数不适用 ({1})", z, e.Message); }
         }
     }
 }

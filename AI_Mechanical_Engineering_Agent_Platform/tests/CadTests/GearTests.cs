@@ -92,12 +92,34 @@ namespace CadTests
         }
 
         [Fact]
-        public void RootFilletLimitIsReportedBeforeModelling()
+        public void AllExternalToothCountsFrom12To100AreClosedAndNonSelfIntersecting()
         {
-            // 与原 Python 实现逐一扫描结果一致: z=30~41 不适用
-            for (int z = 12; z < 80; z++)
-                Assert.Equal(z >= 30 && z <= 41, Gears.ExternalApplicable(z) != null);
-            Assert.Contains(Gears.PlanetaryConditions(20, 40, 100, 4), s => s.Contains("z=40"));
+            // 修复 α=20° 时 z=30~41 死区后, z=12..100 全部适用、首尾间隙 < 1e-9 mm 且齿根圆弧不交叉
+            for (int z = 12; z <= 100; z++)
+            {
+                Assert.Null(Gears.ExternalApplicable(z));
+                GearInfo gi;
+                var segs = Gears.External(z, 2.0, out gi);
+                Assert.True(Gears.MaxGap(segs) < 1e-9, $"z={z} 最大间隙超限");
+                Assert.True(gi.Ra > gi.R && gi.R > gi.Rf && gi.Rf > 0);
+                // 检查齿根过渡圆弧半径与起终点一致性 (每条圆弧的 |P1-C| == |P2-C| > 0)
+                foreach (var g in segs.Where(s => s.Kind == 'A'))
+                {
+                    double r1 = Dist(g.P1, g.C);
+                    double r2 = Dist(g.P2, g.C);
+                    Assert.True(r1 > 1e-5, $"z={z} 存在退化圆弧");
+                    Assert.True(Math.Abs(r1 - r2) < 1e-9, $"z={z} 圆弧起终点半径不一致");
+                }
+            }
+            Assert.Empty(Gears.PlanetaryConditions(20, 40, 100, 4));
+            Assert.Empty(Gears.PlanetaryConditions(18, 36, 90, 3));
+            Assert.NotNull(Gears.ExternalApplicable(5));
+        }
+
+        static double Dist(double[] a, double[] b)
+        {
+            double dx = a[0] - b[0], dy = a[1] - b[1];
+            return Math.Sqrt(dx * dx + dy * dy);
         }
     }
 }

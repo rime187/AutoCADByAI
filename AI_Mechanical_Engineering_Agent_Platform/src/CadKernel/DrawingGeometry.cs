@@ -8,7 +8,7 @@ namespace CadKernel
 {
     public static partial class Drw
     {
-        class Seg { public bool Circle; public double X1, Y1, X2, Y2, Cx, Cy, R; public object Ent; }
+        internal class Seg { public bool Circle; public double X1, Y1, X2, Y2, Cx, Cy, R; public object Ent; }
 
         /// <summary>GetPolylines7 中的一条记录: 类型、几何数据 (起点, 个数)、折线点 (起点, 个数), Index = 对应实体序号</summary>
         internal struct PolyRec { public int Index, Type, GeomAt, GeomLen, PtsAt, Np; }

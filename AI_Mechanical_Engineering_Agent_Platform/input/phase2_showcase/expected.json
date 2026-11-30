@@ -1,0 +1,135 @@
+{
+  "note": "回归基准, 由 cad baseline 从人工确认无误的运行生成; 结果有意改变时重新生成并在提交说明里写明原因",
+  "source_run": "20261122_173249_reg_phase2_showcase",
+  "checks": [
+    "参数校验",
+    "模型完整性",
+    "干涉检查",
+    "物料清单",
+    "阶段二新原语解析校核",
+    "工程图生成",
+    "工程图参考",
+    "STEP 身份与内容",
+    "图纸版面审核",
+    "外形尺寸读数与几何一致",
+    "图纸合订"
+  ],
+  "metrics": {
+    "STEP/实体数": {
+      "value": 6,
+      "tol": 0,
+      "tol_pct": 0
+    },
+    "物料/件数": {
+      "value": 6,
+      "tol": 0,
+      "tol_pct": 0
+    },
+    "物料/种数": {
+      "value": 6,
+      "tol": 0,
+      "tol_pct": 0
+    },
+    "物料/质量kg": {
+      "value": 2.982,
+      "tol": 0,
+      "tol_pct": 0.5
+    },
+    "装配/P2-000_阶段二新原语样例/宽mm": {
+      "value": 68.0001,
+      "tol": 1,
+      "tol_pct": 0
+    },
+    "装配/P2-000_阶段二新原语样例/长mm": {
+      "value": 453,
+      "tol": 1,
+      "tol_pct": 0
+    },
+    "装配/P2-000_阶段二新原语样例/零件数": {
+      "value": 6,
+      "tol": 0,
+      "tol_pct": 0
+    },
+    "装配/P2-000_阶段二新原语样例/高mm": {
+      "value": 204,
+      "tol": 1,
+      "tol_pct": 0
+    }
+  },
+  "drawings": [
+    {
+      "file": "P2-001_多特征参数台阶块.SLDDRW",
+      "size": "A3",
+      "scale": "2:1",
+      "dims": 5,
+      "holes": 3,
+      "extents": [
+        35,
+        50,
+        100
+      ]
+    },
+    {
+      "file": "P2-002_偏心圆阵与偏移镜像板.SLDDRW",
+      "size": "A3",
+      "scale": "1:1",
+      "dims": 3,
+      "holes": 14,
+      "extents": [
+        20,
+        60,
+        120
+      ]
+    },
+    {
+      "file": "P2-003_90度扫掠弯管.SLDDRW",
+      "size": "A3",
+      "scale": "2:1",
+      "dims": 0,
+      "holes": 1,
+      "extents": []
+    },
+    {
+      "file": "P2-004_矩形变径放样段.SLDDRW",
+      "size": "A3",
+      "scale": "2.5:1",
+      "dims": 1,
+      "holes": 0,
+      "extents": [
+        50
+      ]
+    },
+    {
+      "file": "P2-005_抽壳倒角罩壳.SLDDRW",
+      "size": "A3",
+      "scale": "2.5:1",
+      "dims": 3,
+      "holes": 0,
+      "extents": [
+        40,
+        60,
+        80
+      ]
+    },
+    {
+      "file": "P2-006_中齿数直齿轮.SLDDRW",
+      "size": "A3",
+      "scale": "1:1",
+      "dims": 2,
+      "holes": 0,
+      "extents": []
+    },
+    {
+      "file": "装配图/P2-000_阶段二新原语样例.SLDDRW",
+      "size": "A2",
+      "scale": "1:2",
+      "dims": 3,
+      "balloons": 6,
+      "extents": [
+        50,
+        196,
+        290
+      ]
+    }
+  ]
+}

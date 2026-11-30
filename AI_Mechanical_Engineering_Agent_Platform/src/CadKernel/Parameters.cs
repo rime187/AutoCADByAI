@@ -8,9 +8,9 @@ using SolidWorks.Interop.swconst;
 namespace CadKernel
 {
     /// <summary>
-    /// 具名长度尺寸、配置与单配置方程式。参考 REASW 20261015_parametric_v2、
-    /// 20261019_expanded_attempt02/R06/R07 和 attempt04/R08 的冻结 runner_snapshot。
-    /// 来源仅认证指定 SP05 窄案例; 本平台仍须独立运行验收, 不支持多配置 Add3。
+    /// 具名长度尺寸、草图约束、配置与单配置方程式原语。
+    /// 保留原有 Block / ConstrainedCylinder / DriveSingleConfiguration 兼容入口,
+    /// 同时提供可复用于多特征零件的通用草图尺寸、多特征命名及全局变量绑定能力 (仍严守单配置 Add2 边界, 不支持多配置 Add3)。
     /// </summary>
     public static class Parameters
     {
@@ -45,11 +45,30 @@ namespace CadKernel
             return "\"" + dimension + "\" = \"" + variable + "\"";
         }
 
-        static void ValidateDimensionName(string name)
+        internal static void ValidateDimensionName(string name)
         {
             string[] fields = (name ?? "").Split('@');
             if (fields.Length != 2) throw new ArgumentException("尺寸名须为 Name@Feature", nameof(name));
             Identifier(fields[0], nameof(name)); Identifier(fields[1], nameof(name));
+        }
+
+        /// <summary>在方程式列表中查找全局变量定义 `"var" = ...` 的索引, 未找到返回 -1。</summary>
+        internal static int FindVariableEquationIndex(IEnumerable<string> equations, string variable)
+        {
+            Identifier(variable, nameof(variable));
+            string prefix = "\"" + variable + "\"";
+            int i = 0;
+            foreach (string raw in equations ?? Enumerable.Empty<string>())
+            {
+                string s = (raw ?? "").TrimStart();
+                if (s.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    string rest = s.Substring(prefix.Length).TrimStart();
+                    if (rest.StartsWith("=", StringComparison.Ordinal)) return i;
+                }
+                i++;
+            }
+            return -1;
         }
 
         internal static void Activate(ModelDoc2 model)
@@ -86,25 +105,108 @@ namespace CadKernel
             if (Math.Abs(ValueMm(dimension) - valueMm) > 1e-6) throw new InvalidOperationException("尺寸赋值读回不符: " + name);
         }
 
-        static Feature ActiveProfile(ModelDoc2 model)
+        /// <summary>重命名当前活动草图特征 (sketchName 为 null 时保留 SolidWorks 默认命名)。</summary>
+        public static Feature ActiveProfile(ModelDoc2 model, string sketchName = Profile)
         {
             if (model.SketchManager.ActiveSketch == null) throw new InvalidOperationException("不在草图编辑状态");
-            Feature found = null;
-            for (Feature f = model.FirstFeature() as Feature; f != null; f = f.GetNextFeature() as Feature)
-                if (f.GetTypeName2() == "ProfileFeature") found = f;
+            Feature found = model.SketchManager.ActiveSketch as Feature;
+            if (found == null)
+            {
+                for (Feature f = model.FirstFeature() as Feature; f != null; f = f.GetNextFeature() as Feature)
+                    if (f.GetTypeName2() == "ProfileFeature") found = f;
+            }
             if (found == null) throw new InvalidOperationException("找不到活动草图特征");
-            found.Name = Profile;
+            if (sketchName != null)
+            {
+                Identifier(sketchName, nameof(sketchName));
+                found.Name = sketchName;
+            }
             return found;
         }
 
-        /// <summary>在新零件中建立具名宽高深块; 拉伸仍由 Sk.Ext 执行并校验。</summary>
-        public static Feature Block(ModelDoc2 model, double widthMm, double heightMm, double depthMm)
+        /// <summary>在受约束草图中固定指定草图点 (sgFIXED)。</summary>
+        public static void FixPoint(ModelDoc2 model, SketchPoint point)
+        {
+            if (point == null) throw new ArgumentNullException(nameof(point));
+            model.ClearSelection2(true);
+            if (!point.Select4(false, null)) throw new InvalidOperationException("草图点选择失败");
+            PatternFeatures.RequireSelection(model, new[] { ((int)swSelectType_e.swSelSKETCHPOINTS, 0) });
+            model.SketchAddConstraints("sgFIXED");
+            model.ClearSelection2(true);
+        }
+
+        /// <summary>在受约束草图中给线段添加具名水平驱动尺寸并校验读回。</summary>
+        public static Dimension DimHorizontal(ModelDoc2 model, SketchSegment segment, string name, double valueMm, double textXmm = 0, double textYmm = -15)
+        {
+            if (segment == null) throw new ArgumentNullException(nameof(segment));
+            Identifier(name, nameof(name)); Positive(valueMm, nameof(valueMm));
+            model.ClearSelection2(true);
+            if (!segment.Select4(false, null)) throw new InvalidOperationException("水平尺寸线段选择失败: " + name);
+            PatternFeatures.RequireSelection(model, new[] { ((int)swSelectType_e.swSelSKETCHSEGS, 0) });
+            var display = model.AddHorizontalDimension2(textXmm * Sw.MM, textYmm * Sw.MM, 0) as DisplayDimension;
+            var dim = display?.GetDimension2(0) as Dimension;
+            NameAndSet(dim, name, valueMm);
+            model.ClearSelection2(true);
+            return dim;
+        }
+
+        /// <summary>在受约束草图中给线段添加具名竖直驱动尺寸并校验读回。</summary>
+        public static Dimension DimVertical(ModelDoc2 model, SketchSegment segment, string name, double valueMm, double textXmm = -15, double textYmm = 0)
+        {
+            if (segment == null) throw new ArgumentNullException(nameof(segment));
+            Identifier(name, nameof(name)); Positive(valueMm, nameof(valueMm));
+            model.ClearSelection2(true);
+            if (!segment.Select4(false, null)) throw new InvalidOperationException("竖直尺寸线段选择失败: " + name);
+            PatternFeatures.RequireSelection(model, new[] { ((int)swSelectType_e.swSelSKETCHSEGS, 0) });
+            var display = model.AddVerticalDimension2(textXmm * Sw.MM, textYmm * Sw.MM, 0) as DisplayDimension;
+            var dim = display?.GetDimension2(0) as Dimension;
+            NameAndSet(dim, name, valueMm);
+            model.ClearSelection2(true);
+            return dim;
+        }
+
+        /// <summary>在受约束草图中给圆添加具名直径驱动尺寸并校验读回。</summary>
+        public static Dimension DimDiameter(ModelDoc2 model, SketchSegment circle, string name, double valueMm, double textXmm, double textYmm)
+        {
+            if (circle == null) throw new ArgumentNullException(nameof(circle));
+            Identifier(name, nameof(name)); Positive(valueMm, nameof(valueMm));
+            model.ClearSelection2(true);
+            if (!circle.Select4(false, null)) throw new InvalidOperationException("直径圆选择失败: " + name);
+            PatternFeatures.RequireSelection(model, new[] { ((int)swSelectType_e.swSelSKETCHSEGS, 0) });
+            var display = model.AddDiameterDimension2(textXmm * Sw.MM, textYmm * Sw.MM, 0) as DisplayDimension;
+            var dim = display?.GetDimension2(0) as Dimension;
+            NameAndSet(dim, name, valueMm);
+            model.ClearSelection2(true);
+            return dim;
+        }
+
+        /// <summary>给已有特征的内部尺寸 (如 D1) 赋新名与数值并核对读回。</summary>
+        public static void NameFeatureDimension(Feature feature, string rawDimName, string newName, double valueMm)
+        {
+            if (feature == null) throw new ArgumentNullException(nameof(feature));
+            NameAndSet(feature.Parameter(rawDimName) as Dimension, newName, valueMm);
+        }
+
+        static Sk OpenSketchOnPlane(ModelDoc2 model, int plane, double offsetMm)
+        {
+            return plane == 0 ? Sk.XY(model, offsetMm) : plane == 1 ? Sk.XZ(model, offsetMm) : plane == 2 ? Sk.YZ(model, offsetMm)
+                : throw new ArgumentOutOfRangeException(nameof(plane), "基准面索引须为 0(XY) / 1(XZ) / 2(YZ)");
+        }
+
+        /// <summary>
+        /// 建立具名宽高深块; 默认沿用 ParameterProfile / ParameterBoss, 也可自定义特征与尺寸名称以在同一零件中建多个具名参数化特征。
+        /// 拉伸仍由 Sk.Ext 执行并校验体积。
+        /// </summary>
+        public static Feature Block(ModelDoc2 model, double widthMm, double heightMm, double depthMm,
+            string sketchName = Profile, string featureName = Boss, string widthDim = "Width", string heightDim = "Height", string depthDim = "Depth",
+            int plane = 0, double planeOffsetMm = 0, int dir = 1, bool merge = true)
         {
             Positive(widthMm, nameof(widthMm)); Positive(heightMm, nameof(heightMm)); Positive(depthMm, nameof(depthMm));
+            if (featureName != null) Identifier(featureName, nameof(featureName));
             Activate(model);
-            var sketch = Sk.XY(model);
-            model.SketchManager.AddToDB = false; // 中心矩形需要其自动几何关系, 之后由驱动尺寸更新整体轮廓。
-            ActiveProfile(model);
+            bool freshPart = Sw.BodyCount(model) == 0;
+            var sketch = OpenSketchOnPlane(model, plane, planeOffsetMm).Constrained();
+            ActiveProfile(model, sketchName);
             var segments = model.SketchManager.CreateCenterRectangle(0, 0, 0, widthMm * Sw.MM / 2, heightMm * Sw.MM / 2, 0) as object[];
             if (segments == null) throw new InvalidOperationException("中心矩形创建失败");
             SketchSegment horizontal = null, vertical = null;
@@ -118,56 +220,44 @@ namespace CadKernel
                 if (Math.Abs(a.X - b.X) < 1e-8 && Math.Abs(a.Y - b.Y) > 1e-5 && vertical == null) vertical = segment;
             }
             if (horizontal == null || vertical == null) throw new InvalidOperationException("矩形轮廓缺少水平或竖直边");
-            model.ClearSelection2(true);
-            if (!horizontal.Select4(false, null)) throw new InvalidOperationException("宽度边选择失败");
-            PatternFeatures.RequireSelection(model, new[] { ((int)swSelectType_e.swSelSKETCHSEGS, 0) });
-            var dw = model.AddHorizontalDimension2(0, -(heightMm / 2 + 15) * Sw.MM, 0) as DisplayDimension;
-            NameAndSet(dw?.GetDimension2(0) as Dimension, "Width", widthMm);
-            model.ClearSelection2(true);
-            if (!vertical.Select4(false, null)) throw new InvalidOperationException("高度边选择失败");
-            PatternFeatures.RequireSelection(model, new[] { ((int)swSelectType_e.swSelSKETCHSEGS, 0) });
-            var dh = model.AddVerticalDimension2(-(widthMm / 2 + 15) * Sw.MM, 0, 0) as DisplayDimension;
-            NameAndSet(dh?.GetDimension2(0) as Dimension, "Height", heightMm);
-            Feature boss = sketch.Ext(depthMm);
-            boss.Name = Boss;
-            NameAndSet(boss.Parameter("D1") as Dimension, "Depth", depthMm);
-            Rebuild(model);
-            AssertVolume(model, widthMm * heightMm * depthMm);
+            DimHorizontal(model, horizontal, widthDim, widthMm, 0, -(heightMm / 2 + 15));
+            DimVertical(model, vertical, heightDim, heightMm, -(widthMm / 2 + 15), 0);
+            Feature boss = sketch.Ext(depthMm, dir, merge);
+            if (featureName != null) boss.Name = featureName;
+            NameFeatureDimension(boss, "D1", depthDim, depthMm);
+            Rebuild(model, expectedBodies: freshPart ? 1 : (int?)null);
+            if (freshPart) AssertVolume(model, widthMm * heightMm * depthMm);
             return boss;
         }
 
-        /// <summary>固定圆心 + 直径驱动的完全约束圆; 仅认证此类圆, 不宣称任意草图求解。</summary>
-        public static Feature ConstrainedCylinder(ModelDoc2 model, double diameterMm, double depthMm, double xMm = 0, double yMm = 0)
+        /// <summary>固定圆心 + 直径驱动的完全约束圆柱; 支持自定义草图/特征/尺寸名称与基准面偏移。</summary>
+        public static Feature ConstrainedCylinder(ModelDoc2 model, double diameterMm, double depthMm, double xMm = 0, double yMm = 0,
+            string sketchName = Profile, string featureName = Boss, string diameterDim = "Diameter", string depthDim = "Depth",
+            int plane = 0, double planeOffsetMm = 0, int dir = 1, bool merge = true)
         {
             Positive(diameterMm, nameof(diameterMm)); Positive(depthMm, nameof(depthMm));
             if (!double.IsFinite(xMm) || !double.IsFinite(yMm)) throw new ArgumentException("圆心必须有限");
+            if (featureName != null) Identifier(featureName, nameof(featureName));
             Activate(model);
-            var context = Sk.XY(model);
-            model.SketchManager.AddToDB = false;
-            ActiveProfile(model);
+            bool freshPart = Sw.BodyCount(model) == 0;
+            var context = OpenSketchOnPlane(model, plane, planeOffsetMm).Constrained();
+            ActiveProfile(model, sketchName);
             var circle = model.SketchManager.CreateCircleByRadius(xMm * Sw.MM, yMm * Sw.MM, 0, diameterMm * Sw.MM / 2) as SketchSegment;
             if (circle == null) throw new InvalidOperationException("圆创建失败");
             var center = ((SketchArc)circle).GetCenterPoint2() as SketchPoint;
-            model.ClearSelection2(true);
-            if (center == null || !center.Select4(false, null)) throw new InvalidOperationException("圆心选择失败");
-            PatternFeatures.RequireSelection(model, new[] { ((int)swSelectType_e.swSelSKETCHPOINTS, 0) });
-            model.SketchAddConstraints("sgFIXED");
-            model.ClearSelection2(true);
-            if (!circle.Select4(false, null)) throw new InvalidOperationException("直径圆选择失败");
-            PatternFeatures.RequireSelection(model, new[] { ((int)swSelectType_e.swSelSKETCHSEGS, 0) });
-            var display = model.AddDiameterDimension2((xMm + diameterMm) * Sw.MM, (yMm + diameterMm) * Sw.MM, 0) as DisplayDimension;
-            NameAndSet(display?.GetDimension2(0) as Dimension, "Diameter", diameterMm);
+            FixPoint(model, center);
+            DimDiameter(model, circle, diameterDim, diameterMm, xMm + diameterMm, yMm + diameterMm);
             int state = ((Sketch)model.SketchManager.ActiveSketch).GetConstrainedStatus();
             if (state != (int)swConstrainedStatus_e.swFullyConstrained) throw new InvalidOperationException("圆草图未完全约束: " + state);
             var readCenter = (SketchPoint)((SketchArc)circle).GetCenterPoint2();
             if (circle.ConstructionGeometry || Math.Abs(readCenter.X / Sw.MM - xMm) > 1e-6 || Math.Abs(readCenter.Y / Sw.MM - yMm) > 1e-6 ||
                 Math.Abs(((SketchArc)circle).GetRadius() / Sw.MM - diameterMm / 2) > 1e-6)
                 throw new InvalidOperationException("完全约束圆的圆心或半径读回不符");
-            Feature boss = context.Ext(depthMm);
-            boss.Name = Boss;
-            NameAndSet(boss.Parameter("D1") as Dimension, "Depth", depthMm);
-            Rebuild(model);
-            AssertVolume(model, Math.PI * diameterMm * diameterMm / 4 * depthMm);
+            Feature boss = context.Ext(depthMm, dir, merge);
+            if (featureName != null) boss.Name = featureName;
+            NameFeatureDimension(boss, "D1", depthDim, depthMm);
+            Rebuild(model, expectedBodies: freshPart ? 1 : (int?)null);
+            if (freshPart) AssertVolume(model, Math.PI * diameterMm * diameterMm / 4 * depthMm);
             return boss;
         }
 
@@ -177,13 +267,13 @@ namespace CadKernel
             return ValueMm(FindDimension(model, dimension)); // 每次读取重新取得, 不跨配置缓存 Dimension。
         }
 
-        public static void SetMm(ModelDoc2 model, string dimension, double millimeters)
+        public static void SetMm(ModelDoc2 model, string dimension, double millimeters, int? expectedBodies = 1)
         {
             Positive(millimeters, nameof(millimeters)); Activate(model);
             var value = FindDimension(model, dimension);
             int status = value.SetSystemValue3(millimeters * Sw.MM, (int)swSetValueInConfiguration_e.swSetValue_InThisConfiguration, null);
             if (status != (int)swSetValueReturnStatus_e.swSetValue_Successful) throw new InvalidOperationException("驱动尺寸修改失败: " + dimension + ", status=" + status);
-            Rebuild(model);
+            Rebuild(model, expectedBodies);
             if (Math.Abs(ReadMm(model, dimension) - millimeters) > 1e-6) throw new InvalidOperationException("重建后具名尺寸不符: " + dimension);
         }
 
@@ -239,22 +329,64 @@ namespace CadKernel
             return InConfiguration(() => model.ConfigurationManager.ActiveConfiguration.Name, cfg => SelectConfiguration(model, cfg), name, body);
         }
 
-        /// <summary>单配置 Add2 路线, 显式检查初值和更新值; 不回退到尚未证实的 Add3。</summary>
-        public static void DriveSingleConfiguration(ModelDoc2 model, string dimension, string variable, double initialMm, double finalMm)
+        static int FindEquationIndex(EquationMgr equations, string variable)
         {
-            string initial = VariableEquation(variable, initialMm), final = VariableEquation(variable, finalMm);
+            var existing = new List<string>();
+            int count = equations.GetCount();
+            for (int i = 0; i < count; i++) existing.Add(equations.get_Equation(i));
+            return FindVariableEquationIndex(existing, variable);
+        }
+
+        /// <summary>单配置 Add2 设置或更新全局变量方程式 ("variable" = valueMm), 严守单配置边界, 返回方程式索引。</summary>
+        public static int SetEquation(ModelDoc2 model, string variable, double valueMm, int? expectedBodies = 1)
+        {
+            string eq = VariableEquation(variable, valueMm);
+            Activate(model);
+            RequireSingleConfiguration(model.GetConfigurationCount());
+            var equations = (EquationMgr)model.GetEquationMgr();
+            equations.AutomaticRebuild = true;
+            equations.AutomaticSolveOrder = true;
+            int index = FindEquationIndex(equations, variable);
+            if (index >= 0) equations.set_Equation(index, eq);
+            else
+            {
+                index = equations.Add2(-1, eq, false);
+                if (index < 0) throw new InvalidOperationException("Add2 全局变量方程式创建失败: " + variable);
+            }
+            equations.EvaluateAll();
+            Rebuild(model, expectedBodies);
+            return FindEquationIndex(equations, variable);
+        }
+
+        /// <summary>单配置 Add2 将具名尺寸绑定到已有全局变量 ("dim@feat" = "variable"), 并核对重建后读数与变量值一致。</summary>
+        public static int BindDimension(ModelDoc2 model, string dimension, string variable, int? expectedBodies = 1)
+        {
             string driving = DrivingEquation(dimension, variable);
             Activate(model);
             RequireSingleConfiguration(model.GetConfigurationCount());
             var equations = (EquationMgr)model.GetEquationMgr();
-            equations.AutomaticRebuild = true; equations.AutomaticSolveOrder = true;
-            int index = equations.Add2(-1, initial, false);
-            if (index < 0 || equations.Add2(-1, driving, false) < 0) throw new InvalidOperationException("Add2 方程式创建失败");
-            equations.EvaluateAll(); Rebuild(model);
+            equations.AutomaticRebuild = true;
+            equations.AutomaticSolveOrder = true;
+            if (FindEquationIndex(equations, variable) < 0) throw new InvalidOperationException("未找到全局变量方程式: " + variable);
+            int idx = equations.Add2(-1, driving, false);
+            if (idx < 0) throw new InvalidOperationException("Add2 驱动方程式创建失败: " + dimension);
+            equations.EvaluateAll();
+            Rebuild(model, expectedBodies);
+            int varIdx = FindEquationIndex(equations, variable);
+            if (varIdx < 0) throw new InvalidOperationException("重建后找不到全局变量方程式: " + variable);
+            double expectedMm = equations.get_Value(varIdx);
+            if (Math.Abs(ReadMm(model, dimension) - expectedMm) > 1e-6)
+                throw new InvalidOperationException("单配置方程式未驱动尺寸: " + dimension);
+            return idx;
+        }
+
+        /// <summary>单配置 Add2 路线, 显式检查初值和更新值; 不回退到尚未证实的 Add3。</summary>
+        public static void DriveSingleConfiguration(ModelDoc2 model, string dimension, string variable, double initialMm, double finalMm)
+        {
+            SetEquation(model, variable, initialMm);
+            BindDimension(model, dimension, variable);
             if (Math.Abs(ReadMm(model, dimension) - initialMm) > 1e-6) throw new InvalidOperationException("单配置方程式初值未驱动几何");
-            equations = (EquationMgr)model.GetEquationMgr();
-            equations.set_Equation(index, final);
-            equations.EvaluateAll(); Rebuild(model);
+            SetEquation(model, variable, finalMm);
             if (Math.Abs(ReadMm(model, dimension) - finalMm) > 1e-6) throw new InvalidOperationException("单配置方程式更新未驱动几何");
         }
 
@@ -263,12 +395,13 @@ namespace CadKernel
             if (count != 1) throw new InvalidOperationException("Add2 方程式仅支持单配置; 多配置 Add3 尚未验证");
         }
 
-        public static void Rebuild(ModelDoc2 model)
+        public static void Rebuild(ModelDoc2 model, int? expectedBodies = 1)
         {
             model.ClearSelection2(true);
             if (model.SketchManager.ActiveSketch != null) throw new InvalidOperationException("仍在草图编辑状态");
             if (!model.EditRebuild3()) throw new InvalidOperationException("参数化重建失败");
-            if (Sw.BodyCount(model) != 1) throw new InvalidOperationException("参数化零件不是单实体");
+            if (expectedBodies.HasValue && Sw.BodyCount(model) != expectedBodies.Value)
+                throw new InvalidOperationException("参数化零件实体数不符: 实际 " + Sw.BodyCount(model) + ", 预期 " + expectedBodies.Value);
             for (Feature f = model.FirstFeature() as Feature; f != null; f = f.GetNextFeature() as Feature)
             {
                 bool warning; int error = f.GetErrorCode2(out warning);
@@ -287,7 +420,7 @@ namespace CadKernel
         }
 
         /// <summary>生产链中重开零件核对指定配置; 最终独立只读验收由 Verification 另行执行。</summary>
-        public static void CheckSavedPart(string path, string configuration, double expectedMm3, IDictionary<string, double> dimensionsMm)
+        public static void CheckSavedPart(string path, string configuration, double expectedMm3, IDictionary<string, double> dimensionsMm, double toleranceMm3 = 1e-3)
         {
             Sw.CloseAll();
             ModelDoc2 model = Sw.Open(path);
@@ -295,7 +428,7 @@ namespace CadKernel
             {
                 InConfiguration(model, configuration, () =>
                 {
-                    AssertVolume(model, expectedMm3);
+                    AssertVolume(model, expectedMm3, toleranceMm3);
                     foreach (var dimension in dimensionsMm)
                         if (Math.Abs(ReadMm(model, dimension.Key) - dimension.Value) > 1e-6)
                             throw new InvalidOperationException("保存后具名尺寸不符: " + configuration + "/" + dimension.Key);

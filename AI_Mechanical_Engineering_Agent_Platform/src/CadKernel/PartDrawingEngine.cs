@@ -28,6 +28,54 @@ namespace CadKernel
             return (DisplayDimension)d.AddVerticalDimension2(sx, sy, 0);
         }
 
+        /// <summary>纯几何匹配 FeatureDimHint 指定的两条平行边 (用于台阶/凸台等内部定位尺寸标注)。</summary>
+        internal static Tuple<Seg, Seg> MatchHintEdges(IList<Seg> segs, FeatureDimHint hint)
+        {
+            if (segs == null || hint == null || !(hint.ToMm > hint.FromMm)) return null;
+            bool vert = string.Equals(hint.Orientation, "V", StringComparison.OrdinalIgnoreCase);
+            double tol = hint.TolMm > 0 ? hint.TolMm * MM : 0.25 * MM;
+            var ls = vert
+                ? segs.Where(s => !s.Circle && Math.Abs(s.Y1 - s.Y2) < 1e-7 && Math.Abs(s.X1 - s.X2) > 1e-4).ToList()
+                : segs.Where(s => !s.Circle && Math.Abs(s.X1 - s.X2) < 1e-7 && Math.Abs(s.Y1 - s.Y2) > 1e-4).ToList();
+            if (ls.Count < 2) return null;
+            Func<Seg, double> pos = s => vert ? s.Y1 : s.X1;
+            Func<Seg, double> len = s => vert ? Math.Abs(s.X1 - s.X2) : Math.Abs(s.Y1 - s.Y2);
+            double lo = ls.Min(pos);
+            double target1 = lo + hint.FromMm * MM, target2 = lo + hint.ToMm * MM;
+            var a = ls.Where(s => Math.Abs(pos(s) - target1) <= tol).OrderByDescending(len).FirstOrDefault();
+            var b = ls.Where(s => Math.Abs(pos(s) - target2) <= tol).OrderByDescending(len).FirstOrDefault();
+            if (a == null || b == null || Math.Abs(pos(b) - pos(a)) < 1e-5) return null;
+            return Tuple.Create(a, b);
+        }
+
+        /// <summary>按 DrawingSpec.ExtraDims 标注内部台阶/凸台定位尺寸。</summary>
+        static int ExtraDims(ModelDoc2 d, View vMain, View vSide, View vBelow, IList<FeatureDimHint> hints)
+        {
+            var cache = new Dictionary<View, List<Seg>>();
+            int n = 0;
+            foreach (var h in hints)
+            {
+                if (h == null) continue;
+                string vw = (h.View ?? "main").ToLowerInvariant();
+                View v = vw == "side" ? vSide : vw == "below" ? vBelow : vMain;
+                if (v == null) continue;
+                if (!cache.TryGetValue(v, out var segs)) cache[v] = segs = Geo(v);
+                var pair = MatchHintEdges(segs, h);
+                if (pair == null) { Sw.Log(string.Format("   额外尺寸未匹配到边线 ({0} {1} {2:0.##}..{3:0.##} mm)", vw, h.Orientation, h.FromMm, h.ToMm)); continue; }
+                double[] ol = (double[])v.GetOutline();
+                bool vert = string.Equals(h.Orientation, "V", StringComparison.OrdinalIgnoreCase);
+                double off = h.OffsetMm * MM;
+                double sx = vert ? (off >= 0 ? ol[2] + off : ol[0] + off) : (ol[0] + ol[2]) / 2;
+                double sy = vert ? (ol[1] + ol[3]) / 2 : (off >= 0 ? ol[3] + off : ol[1] + off);
+                DisplayDimension dm = vert ? DimV(d, v, pair.Item1, pair.Item2, sx, sy) : DimH(d, v, pair.Item1, pair.Item2, sx, sy);
+                if (dm == null) continue;
+                if (!string.IsNullOrEmpty(h.Prefix)) dm.SetText((int)swDimensionTextParts_e.swDimensionTextPrefix, h.Prefix);
+                if (!string.IsNullOrEmpty(h.Fit)) dm.SetText((int)swDimensionTextParts_e.swDimensionTextSuffix, h.Fit);
+                n++;
+            }
+            return n;
+        }
+
         /// <summary>参数表 (左上角在 x,y; 两列 40+56 mm, 行高 4.2 mm, 字高 2.2 mm), 与孔坐标表同一格式</summary>
         static void ParamTable(DrawingDoc dd, List<string[]> rows, double x, double y)
         {
@@ -45,8 +93,11 @@ namespace CadKernel
         static void PartDrawing(ModelDoc2 m, string path, string type)
         {
             string code = Sw.GetProp(m, "代号"), name = Sw.GetProp(m, "名称");
-            var fits = ParseMap(Sw.GetProp(m, "_FITS")); var taps = ParseMap(Sw.GetProp(m, "_TAPS"));
-            string notes = Sw.GetProp(m, "_NOTES"), dxfN = Sw.GetProp(m, "_DXF");
+            var spec = DrawingSpec.FromModel(m, type);
+            var fits = spec.Fits ?? new Dictionary<double, string>();
+            var taps = spec.Taps ?? new Dictionary<double, string>();
+            var noteList = spec.Notes ?? new List<string>();
+            string dxfN = spec.DxfNormal ?? "";
             double[] b = Sw.PartBox(m);
             double dx = b[3] - b[0], dy = b[4] - b[1], dz = b[5] - b[2];
 
@@ -55,7 +106,7 @@ namespace CadKernel
             if (type == "turn") { mainView = "*前视"; mw = dz; mh = Math.Max(dx, dy); depth = Math.Max(dx, dy); }
             else
             {
-                string n = dxfN == "" ? "" : dxfN + "+";
+                string n = DrawingSpec.NormalizeMainNormal(spec.MainNormal) ?? (dxfN == "" ? "" : dxfN + "+");
                 if (n == "") n = HoleFace(m, b);
                 if (n == "")
                 {
@@ -74,14 +125,14 @@ namespace CadKernel
             // ---- 技术要求 (左下角) ----
             var lines = new List<string> { "技术要求" };
             int li = 1;
-            foreach (string t in (notes ?? "").Split('|')) if (t.Trim() != "") lines.AddRange(Wrap(li++ + ". " + t.Trim(), 34));
+            foreach (string t in noteList) if (!string.IsNullOrWhiteSpace(t)) lines.AddRange(Wrap(li++ + ". " + t.Trim(), 34));
             if (dxfN != "") lines.AddRange(Wrap(li++ + ". 外形及全部开孔按 1:1 DXF 数控下料: exports/dxf/" + Path.Combine(RelDir(path), Path.GetFileNameWithoutExtension(path) + ".dxf").Replace('\\', '/'), 34));
             if (!string.IsNullOrEmpty(PartGeneralNote)) lines.AddRange(Wrap(li + ". " + PartGeneralNote, 34));
             double notesTop = Math.Min(0.012 + 0.0046 * lines.Count + 0.002, 0.118);
 
             // ---- 版面 (A3 横, 单位 m) ----
             int predHoles = type == "turn" ? 0 : HoleCount(m, mainView);
-            var param = ParseTable(Sw.GetProp(m, "_TABLE"));
+            var param = spec.ParamTable ?? new List<string[]>();
             bool useHoleTab = holeTable && predHoles > 4;
             bool useTab = useHoleTab || param.Count > 0;
             double paramH = param.Count * 0.0042, holeH = useHoleTab ? (Math.Min(predHoles, 44) + 1) * 0.0042 : 0;
@@ -91,6 +142,8 @@ namespace CadKernel
             double cutLen = cuts.Sum(c => c[1] - c[0]);
             const double BRKGAP = 0.010;
             const double ML = 0.020, MR = 0.022, MB = 0.026, MT = 0.012;
+            // 回转体剖视图上方由 SolidWorks 自动生成 "A-A" 视图标题 (高约 22 mm), 须预留 30 mm 顶距防出框
+            double mt = type == "turn" ? 0.030 : MT;
             double GX = type == "turn" ? 0.040 : 0.032, GY = 0.032;
             double zx0 = 0.030, zy0 = Math.Max(notesTop, 0.076) + 0.004, zy1 = 0.287;
             Func<double, double> wMain = sc => (mw - cutLen) * MM / sc + cuts.Count * BRKGAP;
@@ -109,16 +162,16 @@ namespace CadKernel
                 {
                     if (cuts.Count > 0 && sc < 1) continue;
                     double[] wh0 = groupWH(sc);
-                    if (wh0[0] + ML + MR <= (zx1 - zx0) && wh0[1] + MB + MT <= (zy1 - zy0)) { scale = sc; break; }
+                    if (wh0[0] + ML + MR <= (zx1 - zx0) && wh0[1] + MB + mt <= (zy1 - zy0)) { scale = sc; break; }
                 }
                 double[] G = groupWH(scale);
                 gLeft = zx0 + ML + ((zx1 - zx0) - ML - MR - G[0]) / 2;
-                gTop = zy1 - MT - ((zy1 - zy0) - MT - MB - G[1]) / 2;
+                gTop = zy1 - mt - ((zy1 - zy0) - mt - MB - G[1]) / 2;
                 if (!useTab) break;
                 double k = MM / scale, wm = wMain(scale), mhS = mh * k, dS = (type == "turn" ? mh : depth) * k;
                 var occ = new List<double[]> {
-                    new[] { gLeft - ML, gTop - mhS - MB, gLeft + wm + 0.020, gTop + MT },
-                    new[] { gLeft + wm + GX - 0.006, gTop - mhS - MB, gLeft + wm + GX + dS + MR, gTop + MT } };
+                    new[] { gLeft - ML, gTop - mhS - MB, gLeft + wm + 0.020, gTop + mt },
+                    new[] { gLeft + wm + GX - 0.006, gTop - mhS - MB, gLeft + wm + GX + dS + MR, gTop + mt } };
                 if (threeViews) occ.Add(new[] { gLeft - ML, gTop - mhS - GY - dS - MB, gLeft + wm + 0.020, gTop - mhS - GY + 0.006 });
                 var cand = new List<double[]> {
                     new[] { 0.403 - tabW, 0.287 - tabH, 0.403, 0.287 },
@@ -153,7 +206,8 @@ namespace CadKernel
                 View ve = dd.CreateDrawViewFromModelView3(path, StandardViewName((string[])m.GetModelViewNames(), "*前视"), ex, ey, 0);
                 ve.ScaleDecimal = s1;
                 dd.ActivateView(ve.Name);
-                double L = Math.Max(dx, dy) * 0.8 * MM;
+                // 剖切线两端各伸出零件外轮廓约 8 mm (图纸尺度), 避免放大比例时伸出图框
+                double L = Math.Max(dx, dy) * 0.5 * MM + 0.008 / s1;
                 d.SketchManager.AddToDB = true;
                 SketchSegment ln = d.SketchManager.CreateLine(0, L, 0, 0, -L, 0);
                 d.SketchManager.AddToDB = false;
@@ -200,7 +254,7 @@ namespace CadKernel
                 double u1 = (ToSheet(vMain, p1[0], p1[1], p1[2])[0] - ps0[0]) / vMain.ScaleDecimal, u2 = (ToSheet(vMain, p2[0], p2[1], p2[2])[0] - ps0[0]) / vMain.ScaleDecimal;
                 cutLocal.Add(new[] { Math.Min(u1, u2), Math.Max(u1, u2) });
             }
-            try { nd += type == "turn" ? TurnDims(d, vMain, fits, cutLocal, ParseDias(Sw.GetProp(m, "_DIAS"))) : Overall(d, vMain, marks, true, true); } catch (Exception e) { Sw.Log("   尺寸(主) " + e.Message); }
+            try { nd += type == "turn" ? TurnDims(d, vMain, fits, cutLocal, spec.TurnDiameters) : Overall(d, vMain, marks, true, true); } catch (Exception e) { Sw.Log("   尺寸(主) " + e.Message); }
             try
             {
                 if (vSide != null && type != "turn")
@@ -212,6 +266,8 @@ namespace CadKernel
             }
             catch { }
             try { if (vBelow != null) nd += Overall(d, vBelow, marks, false, true); } catch { }
+            if (spec.ExtraDims != null && spec.ExtraDims.Count > 0)
+                try { nd += ExtraDims(d, vMain, vSide, vBelow, spec.ExtraDims); } catch (Exception e) { Sw.Log("   额外定位尺寸 " + e.Message); }
             int nh = 0;
             View tabView = null;
             if (type != "turn") try
@@ -230,15 +286,15 @@ namespace CadKernel
             // ---- 技术要求 + 粗糙度 ----
             dd.ActivateView(((View)dd.GetFirstView()).Name); d.ClearSelection2(true);
             Note(d, string.Join("\n", lines.ToArray()), 0.028, notesTop, 0.0030);
-            string ra = Sw.GetProp(m, "_RA");
+            string ra = spec.Ra ?? "";
             if (ra != "-") Note(d, "其余 Ra " + (ra == "" ? "3.2" : ra), 0.372, 0.070, 0.0035);
             if (param.Count > 0) try { ParamTable(dd, param, ctx.TabX, paramY); } catch (Exception e) { Sw.Log("   参数表 " + e.Message); }
 
             d.ForceRebuild3(false);
-            if (want.Aggregate(false, (moved, w) => Place(w.Item1, w.Item2, w.Item3) | moved))
+            if (want.Aggregate(false, (moved, w) => Place(w.Item1, w.Item2, w.Item3, 0.420, 0.297) | moved))
             {
                 d.ForceRebuild3(false);
-                foreach (var w in want) if (Place(w.Item1, w.Item2, w.Item3)) Sw.Log("   !! 视图 " + w.Item1.Name + " 重建后又离开请求位置");
+                foreach (var w in want) if (Place(w.Item1, w.Item2, w.Item3, 0.420, 0.297)) Sw.Log("   !! 视图 " + w.Item1.Name + " 重建后又离开请求位置");
             }
             var extentMarks = BuildMarks(marks);
             string dir = Path.Combine(DrwRoot, RelDir(path));

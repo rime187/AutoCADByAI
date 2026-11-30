@@ -46,6 +46,56 @@ namespace CadTests
         }
 
         [Fact]
+        public void VariableEquationIndexLookupMatchesExactNameOnly()
+        {
+            var list = new[]
+            {
+                "\"DrivenWidth2\" = 50mm",
+                "\"Width@ParameterProfile\" = \"DrivenWidth\"",
+                "  \"DrivenWidth\" = 90mm",
+            };
+            Assert.Equal(2, Parameters.FindVariableEquationIndex(list, "DrivenWidth"));
+            Assert.Equal(0, Parameters.FindVariableEquationIndex(list, "DrivenWidth2"));
+            Assert.Equal(-1, Parameters.FindVariableEquationIndex(list, "Missing"));
+        }
+
+        [Theory]
+        [InlineData(4, 360)]
+        [InlineData(3, 180)]
+        [InlineData(2, 0.5)]
+        public void ValidCircularPatternParametersPass(int count, double angleDeg)
+        {
+            PatternFeatures.ValidateCircular(count, angleDeg);
+        }
+
+        [Theory]
+        [InlineData(1, 360)]
+        [InlineData(1001, 360)]
+        [InlineData(4, 0)]
+        [InlineData(4, -30)]
+        [InlineData(4, 361)]
+        [InlineData(4, double.NaN)]
+        public void InvalidCircularPatternParametersRejectedBeforeCom(int count, double angleDeg)
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => PatternFeatures.ValidateCircular(count, angleDeg));
+        }
+
+        [Fact]
+        public void NewFeatureValidatorsRejectInvalidInputsBeforeCom()
+        {
+            Features.ValidateChamfer(1.5, 45);
+            Assert.Throws<ArgumentOutOfRangeException>(() => Features.ValidateChamfer(0, 45));
+            Assert.Throws<ArgumentOutOfRangeException>(() => Features.ValidateChamfer(1.0, 0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => Features.ValidateChamfer(1.0, 90));
+            Features.ValidateLoftCount(2);
+            Assert.Throws<ArgumentOutOfRangeException>(() => Features.ValidateLoftCount(1));
+            Assert.Equal(0, Features.AxisIndex('x'));
+            Assert.Equal(1, Features.AxisIndex('Y'));
+            Assert.Equal(2, Features.AxisIndex('Z'));
+            Assert.Throws<ArgumentOutOfRangeException>(() => Features.AxisIndex('W'));
+        }
+
+        [Fact]
         public void ConfigurationBodyReadsCurrentStateAndRestoresOriginal()
         {
             string current = "Base";

@@ -238,14 +238,19 @@ namespace CadKernel
             return r;
         }
 
-        static Dictionary<double, string> ParseMap(string s)
+        internal static Dictionary<double, string> ParseMap(string s)
         {
             var r = new Dictionary<double, string>();
             if (string.IsNullOrEmpty(s)) return r;
             foreach (string t in s.Split(';'))
             {
                 int i = t.IndexOf(':');
-                if (i > 0) { double dv; if (double.TryParse(t.Substring(0, i), out dv)) r[dv] = t.Substring(i + 1); }
+                if (i > 0)
+                {
+                    double dv;
+                    if (double.TryParse(t.Substring(0, i), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out dv))
+                        r[dv] = t.Substring(i + 1);
+                }
             }
             return r;
         }

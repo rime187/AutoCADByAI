@@ -558,69 +558,51 @@ namespace CadKernel
         }
 
         /// <summary>
-        /// 自制件逐实体识别, 识别出的改为特征重建 (model = bodies), 并逐件报告未重建实体的原因:
-        /// 先试截面拉伸 (Prism), 不是再试钣金 (SheetMetal)。带斜口、横孔的截面拉伸与全部钣金, 先在临时零件中实际建一次,
-        /// 与原实体差集为 0 才采用 (Prism.Verify)。外购件不识别、不重建 (外购件保留样本几何)。
+        /// 自制件通过可插拔识别管线 (BodyRecognitionPipeline) 逐实体识别, 识别出的改为特征重建 (model = bodies),
+        /// 并支持按 (x_t SHA-256 + 识别器版本指纹) 命中本地识别缓存以加速重复导入。外购件不识别、不重建。
         /// 在分类之后调用, 逐个载入 geoDir 中导出的零件几何 (x_t), 用完关闭; 专用实例内存超过 5 GB 时重启。
         /// </summary>
-        static void ApplyRebuild(IEnumerable<ImportPart> parts, string geoDir)
+        static void ApplyRebuild(IEnumerable<ImportPart> parts, string geoDir, BodyRecognitionPipeline pipeline = null, string cacheDir = null)
         {
-            int nParts = 0, nPrism = 0, nCut = 0, nSheet = 0, total = 0;
+            pipeline ??= BodyRecognitionPipeline.Default;
+            cacheDir ??= RecognitionCache.DefaultDir;
+            int nParts = 0, nPrism = 0, nCut = 0, nSheet = 0, total = 0, nCache = 0;
             foreach (var p in parts.OrderBy(x => x.Id))
             {
                 if (p.Kind != "自制件" || p.Model.Type == "tube") continue;
                 total += p.Bodies;
-                Sw.Recycle(5);
-                ModelDoc2 md = Sw.LoadGeometry(Path.Combine(geoDir, Path.GetFileName(p.Model.File)));
-                try { RebuildPart(p, md, ref nParts, ref nPrism, ref nCut, ref nSheet); }
-                finally { Sw.App.CloseDoc(md.GetTitle()); }
+                string file = Path.Combine(geoDir, Path.GetFileName(p.Model.File));
+                PartRecognitionOutcome outcome;
+                bool cached = RecognitionCache.TryLoad(cacheDir, file, pipeline.Fingerprint, p.Bodies, out outcome);
+                if (cached) nCache++;
+                else
+                {
+                    Sw.Recycle(5);
+                    ModelDoc2 md = Sw.LoadGeometry(file);
+                    try { outcome = pipeline.RecognizePart(p.Id, md); }
+                    finally { Sw.App.CloseDoc(md.GetTitle()); }
+                    RecognitionCache.Save(cacheDir, file, pipeline.Fingerprint, outcome);
+                }
+                ApplyOutcome(p, outcome, cached, ref nParts, ref nPrism, ref nCut, ref nSheet);
             }
-            Sw.Log(string.Format("自制件特征重建: {0} 种零件, {1}/{2} 个实体 (截面拉伸 {3}, 其中带斜口 / 横孔 {4}; 钣金 {5})", nParts, nPrism + nSheet, total, nPrism, nCut, nSheet));
+            Sw.Log(string.Format("自制件特征重建: {0} 种零件, {1}/{2} 个实体 (截面拉伸 {3}, 其中带斜口 / 横孔 {4}; 钣金 {5}; 缓存命中 {6})",
+                nParts, nPrism + nSheet, total, nPrism, nCut, nSheet, nCache));
         }
 
-        static void RebuildPart(ImportPart p, ModelDoc2 md, ref int nParts, ref int nPrism, ref int nCut, ref int nSheet)
+        static void ApplyOutcome(ImportPart p, PartRecognitionOutcome o, bool cached, ref int nParts, ref int nPrism, ref int nCut, ref int nSheet)
         {
+            var prisms = o.Prisms ?? new List<PrismDef>();
+            var sheets = o.Sheets ?? new List<SheetDef>();
+            var why = o.UnrebuiltReasons ?? new Dictionary<string, int>();
+            string reasons = string.Join("; ", why.OrderByDescending(x => x.Value).Select(x => x.Key + " ×" + x.Value));
+            if (prisms.Count + sheets.Count > 0)
             {
-                var prisms = new List<PrismDef>();
-                var sheets = new List<SheetDef>();
-                var why = new Dictionary<string, int>();
-                Action<string> count = w => why[w] = why.TryGetValue(w, out int c) ? c + 1 : 1;
-                foreach (Body2 b in (object[])((PartDoc)md).GetBodies2((int)swBodyType_e.swSolidBody, true) ?? new object[0])
-                {
-                    string w;
-                    var pr = Prism.Recognize(b, out w);
-                    if (pr != null && (pr.Cuts != null || pr.Holes != null))
-                    {
-                        string v = Prism.Verify(pr, b);
-                        if (v != null)
-                        {
-                            Sw.Log(string.Format("      {0} 实体 (体积 {1:F0} mm³, 轴 {2}): {3}", p.Id, pr.VolumeMm3, pr.Axis, v));
-                            pr = null; w = "带斜口 / 横孔, 重建后与原实体不符";
-                        }
-                        else nCut++;
-                    }
-                    if (pr != null) { prisms.Add(pr); continue; }
-                    string ws;
-                    var sh = SheetMetal.Recognize(b, out ws);
-                    if (sh != null)
-                    {
-                        string v = Prism.Verify(m => SheetMetal.Build(m, sh), b);
-                        if (v == null) { sheets.Add(sh); continue; }
-                        Sw.Log(string.Format("      {0} 钣金实体 (体积 {1:F0} mm³, ⟂{2}): {3}", p.Id, sh.VolumeMm3, sh.Axis, v));
-                        ws = "钣金, 重建后与原实体不符";
-                    }
-                    // 原因: 看起来像钣金 (有基板与法兰) 时报钣金的, 否则报截面拉伸的
-                    count(ws != null && !ws.StartsWith("钣金: 找不到基板") && !ws.StartsWith("钣金: 基板没有") && !ws.StartsWith("钣金: 没有法兰") ? ws : w);
-                }
-                string reasons = string.Join("; ", why.OrderByDescending(x => x.Value).Select(x => x.Key + " ×" + x.Value));
-                if (prisms.Count + sheets.Count > 0)
-                {
-                    p.Model = new ImportGeometry { Type = "bodies", File = p.Model.File, Prisms = prisms.Count > 0 ? prisms : null, Sheets = sheets.Count > 0 ? sheets : null };
-                    nParts++; nPrism += prisms.Count; nSheet += sheets.Count;
-                }
-                Sw.Log(string.Format("   {0} {1}: 特征重建 {2}/{3} 个实体 (截面拉伸 {4}, 其中带斜口 / 横孔 {5}; 钣金 {6}){7}", p.Id, p.Name, prisms.Count + sheets.Count, p.Bodies,
-                    prisms.Count, prisms.Count(x => x.Cuts != null || x.Holes != null), sheets.Count, reasons == "" ? "" : "; 未重建: " + reasons));
+                p.Model = new ImportGeometry { Type = "bodies", File = p.Model.File, Prisms = prisms.Count > 0 ? prisms : null, Sheets = sheets.Count > 0 ? sheets : null };
+                nParts++; nPrism += prisms.Count; nSheet += sheets.Count; nCut += o.CutCount;
             }
+            Sw.Log(string.Format("   {0} {1}{2}: 特征重建 {3}/{4} 个实体 (截面拉伸 {5}, 其中带斜口 / 横孔 {6}; 钣金 {7}){8}",
+                p.Id, p.Name, cached ? " [缓存]" : "", prisms.Count + sheets.Count, p.Bodies,
+                prisms.Count, prisms.Count(x => x.Cuts != null || x.Holes != null), sheets.Count, reasons == "" ? "" : "; 未重建: " + reasons));
         }
 
         static ImportPart NewPart(ModelDoc2 md, string tempId)
