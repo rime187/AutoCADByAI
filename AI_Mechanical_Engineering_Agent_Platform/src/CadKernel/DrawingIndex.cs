@@ -55,7 +55,7 @@ namespace CadKernel
         /// <summary>一个外形尺寸: 尺寸对象与应有值 (按视图几何, mm)。存盘前取其文字位置写入图纸目录, 后处理在 PDF 上按位置读出标注值核对</summary>
         sealed class ExtentMark { public DisplayDimension Dm; public double Geo; }
 
-        static readonly List<DrawingRecord> Index = new List<DrawingRecord>();
+        static List<DrawingRecord> Index { get { return RunContext.Current.DrawingIndex; } }
 
         static readonly JsonSerializerOptions IndexJsonOptions = new JsonSerializerOptions
         {

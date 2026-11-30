@@ -17,7 +17,7 @@ namespace CadKernel
     /// </summary>
     public sealed class DesignInput
     {
-        public string Task, Project, Title, Dir;
+        public string Task, Project, Title, Dir, Assembly;
         public List<string> Steps = new List<string>();
         public JsonElement Params;
 
@@ -31,6 +31,7 @@ namespace CadKernel
             var d = new DesignInput { Dir = dir, Task = Path.GetFileName(dir) };
             d.Project = Str(r, "project") ?? throw new Exception("design.json 缺少 project");
             d.Title = Str(r, "title");
+            d.Assembly = Str(r, "assembly");
             if (r.TryGetProperty("steps", out var st) && st.ValueKind == JsonValueKind.Array)
                 foreach (var s in st.EnumerateArray()) d.Steps.Add(s.GetString());
             d.Params = r.TryGetProperty("params", out var p) ? p.Clone() : JsonDocument.Parse("{}").RootElement.Clone();
@@ -158,5 +159,46 @@ namespace CadKernel
 
         /// <summary>主装配体内部视图要隐藏的零部件 (null = 不出内部视图)</summary>
         public virtual Func<Component2, bool> InteriorHide { get { return null; } }
+    }
+
+    /// <summary>
+    /// 设计项目发现与加载: 默认扫描内置 CadProjects 程序集;
+    /// 若 design.json 指定了 "assembly": "path/to/ExternalDesign.dll", 则按需加载外挂设计程序集 (无需编进主仓)。
+    /// </summary>
+    public static class ProjectLoader
+    {
+        public static List<CadProject> Discover(System.Reflection.Assembly assembly)
+        {
+            if (assembly == null) throw new ArgumentNullException(nameof(assembly));
+            return assembly.GetTypes()
+                .Where(t => !t.IsAbstract && typeof(CadProject).IsAssignableFrom(t))
+                .Select(t => (CadProject)Activator.CreateInstance(t))
+                .OrderBy(p => p.Id, StringComparer.Ordinal)
+                .ToList();
+        }
+
+        public static CadProject Find(System.Reflection.Assembly builtinAssembly, string projectId, string externalAssemblyPath = null, string baseDir = null)
+        {
+            if (string.IsNullOrWhiteSpace(projectId)) throw new ArgumentException("projectId 不能为空", nameof(projectId));
+            if (!string.IsNullOrWhiteSpace(externalAssemblyPath))
+            {
+                string dll = Path.IsPathRooted(externalAssemblyPath)
+                    ? Path.GetFullPath(externalAssemblyPath)
+                    : Path.GetFullPath(Path.Combine(baseDir ?? Directory.GetCurrentDirectory(), externalAssemblyPath));
+                if (!File.Exists(dll)) throw new FileNotFoundException("找不到外挂设计程序集: " + dll);
+                var extAsm = System.Reflection.Assembly.LoadFrom(dll);
+                var extProjects = Discover(extAsm);
+                var found = extProjects.FirstOrDefault(p => string.Equals(p.Id, projectId, StringComparison.Ordinal));
+                if (found == null)
+                    throw new Exception("外挂程序集 " + Path.GetFileName(dll) + " 中未找到设计项目: " + projectId +
+                        " (可用: " + string.Join(", ", extProjects.Select(p => p.Id)) + ")");
+                return found;
+            }
+            var builtin = Discover(builtinAssembly);
+            var hit = builtin.FirstOrDefault(p => string.Equals(p.Id, projectId, StringComparison.Ordinal));
+            if (hit == null)
+                throw new Exception("未知设计项目: " + projectId + " (可用: " + string.Join(", ", builtin.Select(p => p.Id)) + ")");
+            return hit;
+        }
     }
 }

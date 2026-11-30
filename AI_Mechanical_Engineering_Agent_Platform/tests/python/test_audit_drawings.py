@@ -116,6 +116,47 @@ class DrawingAuditTests(unittest.TestCase):
             self.assertEqual("123.45", mark["text"])
             self.assertAlmostEqual(0.025, mark["tol"])
 
+    def test_render_qa_writes_pngs_and_visual_manifest(self):
+        with tempfile.TemporaryDirectory(prefix="cad_pdf_qa_") as tmp:
+            root = Path(tmp)
+            drw_dir = root / "drawings"
+            qa_dir = root / "images" / "drawings"
+            pdf(drw_dir / "_formats" / "format_A3.pdf")
+            good = drw_dir / "P1_clean.pdf"
+            pdf(good, lambda p: p.insert_text((60 * MM, 80 * MM), "80.0", fontsize=12))
+            bad = drw_dir / "sub" / "P2_bad.pdf"
+
+            def draw_bad(page):
+                page.draw_line((10 * MM, 40 * MM), (80 * MM, 40 * MM))
+                page.insert_text((50 * MM, 100 * MM), "AAA", fontsize=12)
+                page.insert_text((50 * MM, 100 * MM), "BBB", fontsize=12)
+
+            pdf(bad, draw_bad)
+            with pymupdf.open(str(good)) as doc:
+                rect = doc[0].search_for("80.0")[0]
+                x = (rect.x0 + rect.x1) / (2 * MM)
+                y = 297 - (rect.y0 + rect.y1) / (2 * MM)
+            (drw_dir / "index.json").write_text(json.dumps([
+                {"code": "P-001", "name": "洁净件", "scale": "1:1", "kind": "part", "dims": 1, "holes": 0, "remark": "",
+                 "pdf": "P1_clean.pdf", "extent_marks": [[x, y, 80.0]]},
+                {"code": "P-002", "name": "问题件", "scale": "1:1", "kind": "part", "dims": 0, "holes": 0, "remark": "",
+                 "pdf": "sub/P2_bad.pdf", "extent_marks": []},
+            ]), encoding="utf-8")
+
+            manifest = AUDIT.render_qa(str(drw_dir), str(qa_dir), dpi=100)
+            self.assertEqual(2, manifest["total"])
+            self.assertEqual(1, manifest["problem_count"])
+            self.assertTrue((qa_dir / "visual_qa_manifest.json").exists())
+            by_file = {it["file"]: it for it in manifest["items"]}
+            self.assertTrue((qa_dir / by_file["P1_clean.pdf"]["png"]).exists())
+            self.assertTrue((qa_dir / by_file["sub/P2_bad.pdf"]["png"]).exists())
+            self.assertGreater(by_file["P1_clean.pdf"]["png_width_px"], 1000)
+            self.assertEqual("P-001", by_file["P1_clean.pdf"]["index_meta"]["code"])
+            self.assertTrue(by_file["P1_clean.pdf"]["extent_marks"][0]["ok"])
+            kinds = {b["kind"] for b in by_file["sub/P2_bad.pdf"]["problem_boxes_mm"]}
+            self.assertIn("out_of_frame", kinds)
+            self.assertIn("text_overlap", kinds)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,29 +28,30 @@ namespace CadKernel
         static string ScaleText(double n) { return n >= 1 ? "1:" + n : (1 / n).ToString("0.#") + ":1"; }
 
         /// <summary>零件图技术要求末条 (设计项目的通用技术条件), null = 不加</summary>
-        public static string PartGeneralNote;
+        public static string PartGeneralNote { get { return RunContext.Current.PartGeneralNote; } set { RunContext.Current.PartGeneralNote = value; } }
         /// <summary>装配图技术要求 (多行, 不含标题 "技术要求")</summary>
-        public static string AsmNotes = DefaultAsmNotes;
-        const string DefaultAsmNotes = "1. 装配前所有零件清洗干净, 去毛刺。\n2. 螺栓按标准拧紧力矩紧固。\n3. 未注明处按通用技术条件执行。";
+        public static string AsmNotes { get { return RunContext.Current.AsmNotes; } set { RunContext.Current.AsmNotes = value; } }
         /// <summary>强制用 A0 出图的装配体 (如整机总装)</summary>
-        public static readonly HashSet<string> ForceA0 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public static HashSet<string> ForceA0 { get { return RunContext.Current.ForceA0; } }
         /// <summary>明细表只列顶层的装配体 (强制 A0 的总装也是顶层明细)</summary>
-        public static readonly HashSet<string> TopLevelBom = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public static HashSet<string> TopLevelBom { get { return RunContext.Current.TopLevelBom; } }
 
         public const string NeedsDims = "待补尺寸";
         /// <summary>取视图几何的超时 (s): 正常最大的视图 (微波实验炉总装) 也只要几秒, 超过即视为挂起</summary>
         const int GEO_TIMEOUT_S = 300;
         /// <summary>专用实例因挂起被结束 (或崩溃) 后, 同一张图重启实例重画的次数上限</summary>
         const int LOST_RETRIES = 2;
-        static int nOk, nFail, nDxf;
+        static int nOk { get { return RunContext.Current.DrawingOk; } set { RunContext.Current.DrawingOk = value; } }
+        static int nFail { get { return RunContext.Current.DrawingFail; } set { RunContext.Current.DrawingFail = value; } }
+        static int nDxf { get { return RunContext.Current.DrawingDxf; } set { RunContext.Current.DrawingDxf = value; } }
         /// <summary>最近一次 All() 的失败张数</summary>
-        public static int Failed;
+        public static int Failed { get { return RunContext.Current.DrawingFailed; } set { RunContext.Current.DrawingFailed = value; } }
 
         /// <summary>清空出图状态与设计项目的出图设置 (每次运行开始时由 Pipeline 调用)</summary>
         public static void Reset()
         {
             Index.Clear(); nOk = nFail = nDxf = 0; Failed = 0;
-            ForceA0.Clear(); TopLevelBom.Clear(); PartGeneralNote = null; AsmNotes = DefaultAsmNotes;
+            ForceA0.Clear(); TopLevelBom.Clear(); PartGeneralNote = null; AsmNotes = RunContext.DefaultAsmNotes;
         }
 
         /// <summary>

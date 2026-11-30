@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swconst;
 
@@ -25,6 +27,8 @@ namespace CadKernel
             public double L, H, W;
             public bool Failed;
             public string Error;
+            public List<Interf> FreshDetails = new List<Interf>();
+            public List<string> FocusShots = new List<string>();
         }
 
         /// <summary>
@@ -107,13 +111,15 @@ namespace CadKernel
             double[] b = (double[])a.GetBox(0);
             r.L = (b[3] - b[0]) / Sw.MM; r.H = (b[4] - b[1]) / Sw.MM; r.W = (b[5] - b[2]) / Sw.MM;
             Sw.Log(string.Format("{0,-36} 零件 {1,5}  {2:F0}×{3:F0}×{4:F0}", r.Name, r.Parts, r.L, r.H, r.W));
-            r.Interferences = Interference(a, topLevel, md, r.Name, accept, out r.Accepted, out r.Failed, out r.Error);
+            r.Interferences = Interference(a, topLevel, md, r.Name, accept, out r.Accepted, out r.Failed, out r.Error, r.FreshDetails);
+            if (!r.Failed && r.FreshDetails.Count > 0 && !string.IsNullOrEmpty(Run.Dir))
+                r.FocusShots = FocusInterferences(a, r.FreshDetails, Path.Combine(Run.Images, "interferences"), r.Name);
             Sw.CloseAll();
             return r;
         }
 
         static int Interference(AssemblyDoc a, bool topLevel, StringBuilder sb, string title, Func<Interf, bool> accept,
-                                out int accepted, out bool failed, out string error)
+                                out int accepted, out bool failed, out string error, List<Interf> freshOut = null)
         {
             failed = false; error = null; accepted = 0;
             try
@@ -127,6 +133,7 @@ namespace CadKernel
                     Interf d = list[i];
                     bool ok = accept != null && d.Rel != null && accept(d);
                     if (ok) accepted++;
+                    else freshOut?.Add(d);
                     string c1 = d.NameA, c2 = d.NameB;
                     double v = d.VolumeMm3;
                     // 新增的全部列出; 已登记接受的最多列 60 条 (数量照实统计)
@@ -241,6 +248,109 @@ namespace CadKernel
             }
             ((ModelDoc2)a).GraphicsRedraw2();
             return n;
+        }
+
+        /// <summary>
+        /// 对新增干涉零部件逐对隔离高亮并缩放截图 (输出至 images/interferences/ 与 interferences_manifest.json),
+        /// 供多模态 AI 直接目视定位干涉根因。仅在存在新增干涉时调用, 结束时在 finally 中完整恢复可见性。
+        /// </summary>
+        public static List<string> FocusInterferences(AssemblyDoc a, IReadOnlyList<Interf> fresh, string outDir, string asmName = null, int maxShots = 8)
+        {
+            var shots = new List<string>();
+            if (a == null || fresh == null || fresh.Count == 0 || string.IsNullOrWhiteSpace(outDir) || maxShots <= 0) return shots;
+            var md = (ModelDoc2)a;
+            var allComps = ((object[])a.GetComponents(false) ?? new object[0]).OfType<Component2>().ToList();
+            var byName = new Dictionary<string, Component2>(StringComparer.OrdinalIgnoreCase);
+            var origVisible = new Dictionary<Component2, int>();
+            foreach (var c in allComps)
+            {
+                if (!string.IsNullOrEmpty(c.Name2) && !byName.ContainsKey(c.Name2)) byName[c.Name2] = c;
+                origVisible[c] = c.Visible;
+            }
+            var manifestRows = new List<Dictionary<string, object>>();
+            Directory.CreateDirectory(outDir);
+            string prefix = string.IsNullOrWhiteSpace(asmName) ? "asm" : Run.Safe(asmName);
+            int idx = 0;
+            try
+            {
+                foreach (var it in fresh.OrderByDescending(x => x.VolumeMm3).Take(maxShots))
+                {
+                    idx++;
+                    byName.TryGetValue(it.NameA ?? "", out Component2 ca);
+                    byName.TryGetValue(it.NameB ?? "", out Component2 cb);
+                    if (ca == null && cb == null) continue;
+                    var keep = new HashSet<Component2>();
+                    foreach (var c in new[] { ca, cb })
+                        for (Component2 cur = c; cur != null; cur = cur.GetParent()) keep.Add(cur);
+                    foreach (var kv in origVisible)
+                        kv.Key.Visible = keep.Contains(kv.Key)
+                            ? (int)swComponentVisibilityState_e.swComponentVisible
+                            : (int)swComponentVisibilityState_e.swComponentHidden;
+                    md.ClearSelection2(true);
+                    bool sel = false;
+                    if (ca != null) sel |= ca.Select4(false, null, false);
+                    if (cb != null) sel |= cb.Select4(sel, null, false);
+                    md.ShowNamedView2("", (int)swStandardViews_e.swIsometricView);
+                    if (sel) { try { md.ViewZoomToSelection(); } catch { md.ViewZoomtofit2(); } }
+                    else md.ViewZoomtofit2();
+                    md.ViewDisplayShaded();
+                    md.GraphicsRedraw2();
+                    string tagA = Run.Safe((it.NameA ?? "A").Replace('/', '_'));
+                    string tagB = Run.Safe((it.NameB ?? "B").Replace('/', '_'));
+                    if (tagA.Length > 24) tagA = tagA.Substring(0, 24);
+                    if (tagB.Length > 24) tagB = tagB.Substring(0, 24);
+                    string file = Path.Combine(outDir, string.Format("{0}_interf_{1:D2}_{2}__{3}.png", prefix, idx, tagA, tagB));
+                    int e = 0, w = 0;
+                    md.Extension.SaveAs(file, (int)swSaveAsVersion_e.swSaveAsCurrentVersion,
+                        (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, ref e, ref w);
+                    if (File.Exists(file))
+                    {
+                        shots.Add(file);
+                        manifestRows.Add(new Dictionary<string, object>
+                        {
+                            { "file", Path.GetFileName(file) },
+                            { "assembly", asmName ?? "" },
+                            { "name_a", it.NameA ?? "" },
+                            { "name_b", it.NameB ?? "" },
+                            { "volume_mm3", Math.Round(it.VolumeMm3, 3) },
+                        });
+                    }
+                }
+            }
+            catch (Exception ex) { Sw.Log("!! 干涉聚焦截图失败: " + ex.Message); }
+            finally
+            {
+                md.ClearSelection2(true);
+                foreach (var kv in origVisible) try { kv.Key.Visible = kv.Value; } catch { }
+                try { md.GraphicsRedraw2(); } catch { }
+            }
+            if (manifestRows.Count > 0)
+            {
+                string mf = Path.Combine(outDir, "interferences_manifest.json");
+                var merged = new List<Dictionary<string, object>>();
+                if (File.Exists(mf))
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(File.ReadAllText(mf, U8));
+                        if (doc.RootElement.TryGetProperty("items", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var el in arr.EnumerateArray())
+                            {
+                                string prevAsm = el.TryGetProperty("assembly", out var aEl) ? aEl.GetString() : "";
+                                if (string.Equals(prevAsm, asmName ?? "", StringComparison.OrdinalIgnoreCase)) continue;
+                                var row = JsonSerializer.Deserialize<Dictionary<string, object>>(el.GetRawText());
+                                if (row != null) merged.Add(row);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                merged.AddRange(manifestRows);
+                File.WriteAllText(mf, JsonSerializer.Serialize(new { total = merged.Count, items = merged },
+                    new JsonSerializerOptions { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }), U8);
+            }
+            return shots;
         }
 
         // ================================================================ BOM

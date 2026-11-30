@@ -108,7 +108,7 @@ namespace CadKernel
         }
 
         // ================= 紧固件组 (子装配) =================
-        static readonly Dictionary<string, string> Sets = new Dictionary<string, string>();
+        static Dictionary<string, string> Sets { get { return RunContext.Current.FastenerSets; } }
 
         /// <summary>清空紧固件组缓存 (缓存的是上一个运行目录里的子装配路径)</summary>
         public static void Reset() { Sets.Clear(); }

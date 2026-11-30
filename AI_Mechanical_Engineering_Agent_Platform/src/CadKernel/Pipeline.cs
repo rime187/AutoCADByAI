@@ -231,14 +231,14 @@ namespace CadKernel
 
         static string TargetsFile { get { return Path.Combine(Run.Dir, "assemblies.json"); } }
 
-        static void SaveTargets(List<AsmTarget> t)
+        internal static void SaveTargets(List<AsmTarget> t)
         {
             var rows = t.Select(a => new Dictionary<string, object> { { "path", a.Path }, { "top_level", a.TopLevel }, { "drawing", a.Drawing }, { "main", a.Main },
                                                                     { "force_a0", a.ForceA0 }, { "top_level_bom", a.TopLevelBom } });
             File.WriteAllText(TargetsFile, JsonSerializer.Serialize(rows, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }), new UTF8Encoding(false));
         }
 
-        static List<AsmTarget> LoadTargets()
+        internal static List<AsmTarget> LoadTargets()
         {
             if (!File.Exists(TargetsFile)) return null;
             using var doc = JsonDocument.Parse(File.ReadAllText(TargetsFile));
@@ -328,9 +328,10 @@ namespace CadKernel
         static void DoPost(CadProject project)
         {
             string py = Path.Combine(Run.PlatformRoot, "python");
-            // 图纸版面审核 (超出图框 / 压标题栏 / 文字重叠 / 图线压技术要求)
+            // 图纸版面审核 (超出图框 / 压标题栏 / 文字重叠 / 图线压技术要求) + 渲染多模态视觉审图包
             string auditJson = Path.Combine(Run.Checks, "drawing_audit.json");
-            int rc = Python(Path.Combine(py, "audit_drawings.py"), Q(Run.Drawings) + " --json " + Q(auditJson));
+            string qaDir = Path.Combine(Run.Images, "drawings");
+            int rc = Python(Path.Combine(py, "audit_drawings.py"), Q(Run.Drawings) + " --json " + Q(auditJson) + " --render-qa " + Q(qaDir));
             if (rc == 0 && File.Exists(auditJson))
             {
                 using (var doc = JsonDocument.Parse(File.ReadAllText(auditJson)))
@@ -355,9 +356,9 @@ namespace CadKernel
             Run.Check("图纸合订", rc == 0, rc == 0 ? "exports/ 下全套图纸 PDF" : "合订脚本失败 (退出码 " + rc + ")");
         }
 
-        static string Q(string s) { return "\"" + s + "\""; }
+        internal static string Q(string s) { return "\"" + s + "\""; }
 
-        static int Python(string script, string args)
+        internal static int Python(string script, string args)
         {
             var psi = new ProcessStartInfo(Env.Python, Q(script) + " " + args)
             {

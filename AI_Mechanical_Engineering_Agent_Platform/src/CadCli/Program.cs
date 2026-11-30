@@ -43,7 +43,7 @@ namespace CadCli
                         if (args.Length < 2) return Usage();
                         string dir = ResolveInput(root, args[1]);
                         var input = DesignInput.Load(dir);
-                        return Pipeline.Execute(FindProject(input.Project), input, null, Opt("--from"), Opt("--drawings"), regression: args.Contains("--regression"));
+                        return Pipeline.Execute(FindProject(input), input, null, Opt("--from"), Opt("--drawings"), regression: args.Contains("--regression"));
                     }
                     case "resume":
                     {
@@ -52,7 +52,7 @@ namespace CadCli
                         Run.EnsureResumable(runDir);
                         var input = DesignInput.Load(Path.Combine(runDir, "input"));
                         input.Task = ReadTask(runDir) ?? input.Task;
-                        return Pipeline.Execute(FindProject(input.Project), input, runDir, Opt("--from") ?? "drawings", Opt("--drawings"));
+                        return Pipeline.Execute(FindProject(input), input, runDir, Opt("--from") ?? "drawings", Opt("--drawings"));
                     }
                     case "list": return List(root);
                     case "doctor": return Doctor(root);
@@ -66,11 +66,20 @@ namespace CadCli
                         if (args.Length < 2) return Usage();
                         return ImportStep(root, args[1], Opt("--task"), args.Contains("--force"));
                     case "clean":
+                        if (args.Contains("--shutdown", StringComparer.OrdinalIgnoreCase))
+                        {
+                            Sw.Shutdown();
+                            Console.WriteLine("已关闭并退出专用 SolidWorks 实例");
+                            return 0;
+                        }
                         try { Sw.Connect(); Sw.CloseAll(); }
                         finally { Sw.Disconnect(); }
                         Console.WriteLine("已关闭专用实例中 output/ 下的文档");
                         return 0;
                     default:
+                        if (AtomicCommands.TryExecute(cmd, root, args, Opt, a => ResolveInput(root, a), FindProject,
+                            () => args.Length >= 2 ? ReadTask(RunDir(root, args[1])) : null, Usage, out int atomicCode))
+                            return atomicCode;
                         return DiagnosticsCli.TryExecute(cmd, root, args, Opt, Usage, out int code) ? code : Usage();
                 }
             }
@@ -90,6 +99,10 @@ namespace CadCli
             Console.WriteLine("  cad verify <运行目录>                       (独立复验, 新报告写 qa/<时间>_verify_<任务>)");
             Console.WriteLine("  cad baseline <运行目录>                     (看图确认无误后, 把该次结果写成 input/<任务>/expected.json)");
             Console.WriteLine("  cad import <STEP 文件> [--task 任务名] [--force]   (STEP → input/<任务>/import.json + geometry/, 之后 cad run <任务>)");
+            Console.WriteLine("  cad step-part <任务> <零件Id|代号> [--run <运行目录>] [--json]  (增量重建单件并做三道防线校核)");
+            Console.WriteLine("  cad step-asm  <运行目录> [--json]                              (基于已有零件增量重建装配并跑干涉与聚焦截图)");
+            Console.WriteLine("  cad step-draw <运行目录> --only <图号|片段|asm> [--render-qa] [--json]  (只重出单图、审计并可选渲染审图 PNG)");
+            Console.WriteLine("  cad inspect   <模型文件> [--json]                              (只读输出特征树、尺寸、实体、孔位与属性)");
             Console.WriteLine("  cad list | doctor | clean | diag <文件> | dump <工程图> [视图序号] [记录数] | probe-asm <装配体> [--scale 10] [--size a2] [--n 10] [--top-bom] [--preload 装配体] [--out 目录] | probe-prism <x_t> [all|fail] | probe-sheet <x_t> [all|fail] | try-sheet <任务> <零件Id> | try-rebuild <x_t> | probe-faces <x_t> [@x0,y0,z0,x1,y1,z1] | compare-geometry <任务> <零件Id> <零件文件>");
             return 2;
         }
@@ -212,16 +225,12 @@ namespace CadCli
 
         static IEnumerable<CadProject> Projects()
         {
-            var asm = typeof(CadProjects.PlanetaryGear.PlanetaryGearbox).Assembly;
-            return asm.GetTypes().Where(t => !t.IsAbstract && typeof(CadProject).IsAssignableFrom(t))
-                      .Select(t => (CadProject)Activator.CreateInstance(t)).OrderBy(p => p.Id);
+            return ProjectLoader.Discover(typeof(CadProjects.PlanetaryGear.PlanetaryGearbox).Assembly);
         }
 
-        static CadProject FindProject(string id)
+        static CadProject FindProject(DesignInput input)
         {
-            var p = Projects().FirstOrDefault(q => q.Id == id);
-            if (p == null) throw new Exception("未知设计项目: " + id + " (可用: " + string.Join(", ", Projects().Select(q => q.Id)) + ")");
-            return p;
+            return ProjectLoader.Find(typeof(CadProjects.PlanetaryGear.PlanetaryGearbox).Assembly, input.Project, input.Assembly, input.Dir);
         }
 
         internal static int List(string root)
@@ -305,7 +314,7 @@ namespace CadCli
                 try
                 {
                     var input = DesignInput.Load(d);
-                    var project = FindProject(input.Project);
+                    var project = FindProject(input);
                     project.Bind(input);
                     paths.Add(new KeyValuePair<string, PathLimit.Estimate>(input.Task, PathLimit.ForRun(project, input.Task)));
                 }

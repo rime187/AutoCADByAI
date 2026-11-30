@@ -23,8 +23,10 @@ namespace CadKernel
     /// </summary>
     public static class Run
     {
-        public static string PlatformRoot { get; private set; }
-        public static string Dir { get; private set; }
+        static RunContext Ctx { get { return RunContext.Current; } }
+
+        public static string PlatformRoot { get { return Ctx.PlatformRoot; } private set { Ctx.PlatformRoot = value; } }
+        public static string Dir { get { return Ctx.Dir; } private set { Ctx.Dir = value; } }
 
         public static string Models { get { return Path.Combine(Dir, "models"); } }
         public static string Drawings { get { return Path.Combine(Dir, "drawings"); } }
@@ -39,7 +41,7 @@ namespace CadKernel
         /// <summary>机器级状态 (专用 SolidWorks 实例 PID、被临时修改的用户选项原值), 不属于任何一次运行</summary>
         public static string StateDir { get { return Path.Combine(PlatformRoot, ".cad"); } }
 
-        public static RunManifest Manifest { get; private set; } = new RunManifest();
+        public static RunManifest Manifest { get { return Ctx.Manifest; } private set { Ctx.Manifest = value; } }
         static readonly JsonSerializerOptions Json = new JsonSerializerOptions
         {
             WriteIndented = true,
@@ -144,24 +146,40 @@ namespace CadKernel
             return Under(OutputRoot) || Under(QaRoot);
         }
 
-        static TextWriter consoleOut;
-        static StreamWriter logFile;
+        static readonly object LogRouterLock = new object();
+        static RunLogRouter logRouter;
+
+        /// <summary>仅将当前上下文指向已有运行目录并加载清单 (不劫持控制台流, 适合原子增量命令 --json)。</summary>
+        internal static void AttachExisting(string runDir, bool startLog = false)
+        {
+            EnsureResumable(runDir);
+            Dir = Path.GetFullPath(runDir);
+            string mf = Path.Combine(Dir, "run.json");
+            if (!File.Exists(mf)) throw new FileNotFoundException("不是运行目录 (缺 run.json): " + Dir);
+            Manifest = JsonSerializer.Deserialize<RunManifest>(File.ReadAllText(mf), Json) ?? new RunManifest();
+            if (startLog) StartLog();
+        }
+
+        static void EnsureLogRouter()
+        {
+            lock (LogRouterLock)
+            {
+                if (logRouter != null) return;
+                logRouter = new RunLogRouter(Console.Out);
+                Console.SetOut(logRouter);
+            }
+        }
 
         static void StartLog()
         {
-            CloseLog();
-            consoleOut = Console.Out;
-            logFile = new StreamWriter(Path.Combine(Dir, "run.log"), true, new UTF8Encoding(false)) { AutoFlush = true };
-            Console.SetOut(new Tee(consoleOut, logFile));
+            EnsureLogRouter();
+            Ctx.SetLogFile(new StreamWriter(Path.Combine(Dir, "run.log"), true, new UTF8Encoding(false)) { AutoFlush = true });
         }
 
         /// <summary>停止向 run.log 复制控制台输出并释放文件</summary>
         public static void CloseLog()
         {
-            if (logFile == null) return;
-            Console.SetOut(consoleOut);
-            logFile.Dispose();
-            logFile = null;
+            Ctx.CloseLogFile();
         }
 
         /// <summary>记录一个流程步骤的起止、耗时与结论; 抛出的异常照常向上传播 (失败即中止)</summary>
@@ -264,15 +282,15 @@ namespace CadKernel
             return s.Replace(' ', '_');
         }
 
-        sealed class Tee : TextWriter
+        sealed class RunLogRouter : TextWriter
         {
-            readonly TextWriter a, b;
-            public Tee(TextWriter a, TextWriter b) { this.a = a; this.b = b; }
+            readonly TextWriter _baseOut;
+            public RunLogRouter(TextWriter baseOut) { _baseOut = baseOut; }
             public override Encoding Encoding { get { return Encoding.UTF8; } }
-            public override void Write(char value) { a.Write(value); b.Write(value); }
-            public override void Write(string value) { a.Write(value); b.Write(value); }
-            public override void WriteLine(string value) { a.WriteLine(value); b.WriteLine(value); }
-            public override void Flush() { a.Flush(); b.Flush(); }
+            public override void Write(char value) { _baseOut.Write(value); RunContext.Current.WriteLog(w => w.Write(value)); }
+            public override void Write(string value) { _baseOut.Write(value); RunContext.Current.WriteLog(w => w.Write(value)); }
+            public override void WriteLine(string value) { _baseOut.WriteLine(value); RunContext.Current.WriteLog(w => w.WriteLine(value)); }
+            public override void Flush() { _baseOut.Flush(); RunContext.Current.WriteLog(w => w.Flush()); }
         }
     }
 

@@ -112,18 +112,21 @@ namespace CadKernel
     /// </summary>
     public static class Cat
     {
-        public static readonly Dictionary<string, string> Reg = new Dictionary<string, string>();
-        public static readonly Dictionary<string, Part> Parts = new Dictionary<string, Part>();
-        public static int Built;
+        static RunContext Ctx { get { return RunContext.Current; } }
+
+        public static Dictionary<string, string> Reg { get { return Ctx.Reg; } }
+        public static Dictionary<string, Part> Parts { get { return Ctx.Parts; } }
+        public static int Built { get { return Ctx.Built; } set { Ctx.Built = value; } }
 
         /// <summary>写入每个零件的 "项目/版本/设计日期" 属性 (由设计项目设置)</summary>
-        public static string ProjectName = "", Version = "V1.0", Date = DateTime.Now.ToString("yyyy-MM-dd");
-        public static bool Lazy;
+        public static string ProjectName { get { return Ctx.ProjectName; } set { Ctx.ProjectName = value; } }
+        public static string Version { get { return Ctx.Version; } set { Ctx.Version = value; } }
+        public static string Date { get { return Ctx.Date; } set { Ctx.Date = value; } }
+        public static bool Lazy { get { return Ctx.Lazy; } set { Ctx.Lazy = value; } }
 
         // 按需模式: 标识 -> 计划路径; 计划路径 -> 待建定义
-        static readonly Dictionary<string, string> Planned = new Dictionary<string, string>();
-        static readonly Dictionary<string, Tuple<Part, Action<ModelDoc2>>> Pending =
-            new Dictionary<string, Tuple<Part, Action<ModelDoc2>>>(StringComparer.OrdinalIgnoreCase);
+        static Dictionary<string, string> Planned { get { return Ctx.Planned; } }
+        static Dictionary<string, RunContext.PendingPartDef> Pending { get { return Ctx.Pending; } }
 
         static string Safe(string s)
         {
@@ -161,11 +164,69 @@ namespace CadKernel
                 {
                     fp = FileOf(p);
                     Planned[p.Id] = fp;
-                    Pending[fp] = Tuple.Create(p, build);
+                    Pending[fp] = new RunContext.PendingPartDef { Part = p, Build = build };
                 }
                 return fp;
             }
             return Build(p, build);
+        }
+
+        /// <summary>按 Id 或零件代号 Code (不区分大小写) 在已登记/计划建模表中查找零件标识。</summary>
+        internal static bool TryFindPartId(string idOrCode, out string matchedId, out Part partDef)
+        {
+            matchedId = null; partDef = null;
+            if (string.IsNullOrWhiteSpace(idOrCode)) return false;
+            foreach (var kv in Planned)
+            {
+                if (string.Equals(kv.Key, idOrCode, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedId = kv.Key;
+                    if (Pending.TryGetValue(kv.Value, out var d)) partDef = d.Part;
+                    return true;
+                }
+            }
+            foreach (var kv in Planned)
+            {
+                if (Pending.TryGetValue(kv.Value, out var d) && d.Part != null &&
+                    (string.Equals(d.Part.Code, idOrCode, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(d.Part.Name, idOrCode, StringComparison.OrdinalIgnoreCase)))
+                {
+                    matchedId = kv.Key;
+                    partDef = d.Part;
+                    return true;
+                }
+            }
+            foreach (var kv in Parts)
+            {
+                if (string.Equals(kv.Key, idOrCode, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(kv.Value?.Code, idOrCode, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedId = kv.Key;
+                    partDef = kv.Value;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>列出当前上下文中全部已计划 (Lazy) 零件的 (Id, Code, Name) 摘要。</summary>
+        internal static List<(string Id, string Code, string Name)> ListPlanned()
+        {
+            var r = new List<(string, string, string)>();
+            foreach (var kv in Planned)
+            {
+                Pending.TryGetValue(kv.Value, out var d);
+                r.Add((kv.Key, d?.Part?.Code ?? "", d?.Part?.Name ?? ""));
+            }
+            return r;
+        }
+
+        /// <summary>增量装配复用已有零件: 已登记且磁盘文件存在的零件移出待建队列, 仅缺失零件按需补建。</summary>
+        internal static void ReuseExistingBuiltParts()
+        {
+            foreach (var kv in Reg)
+                if (!string.IsNullOrEmpty(kv.Value) && File.Exists(kv.Value))
+                    Pending.Remove(kv.Value);
         }
 
         /// <summary>零件路径; 按需模式下若尚未建则立即建</summary>
@@ -191,11 +252,12 @@ namespace CadKernel
         /// <summary>按路径确保零件已建 (装配体插入前调用); 不是待建零件的路径原样返回</summary>
         public static string EnsureBuilt(string path)
         {
-            Tuple<Part, Action<ModelDoc2>> def;
+            RunContext.PendingPartDef def;
             if (Pending.TryGetValue(path, out def))
             {
                 Pending.Remove(path);
-                Build(def.Item1, def.Item2);
+                if (def.GeometryFile != null) BuildImport(def.Part, def.GeometryFile, def.Build);
+                else Build(def.Part, def.Build);
                 foreach (var kv in new List<KeyValuePair<string, string>>(Planned))
                     if (string.Equals(kv.Value, path, StringComparison.OrdinalIgnoreCase)) Reg[kv.Key] = path;
             }
@@ -209,6 +271,22 @@ namespace CadKernel
         public static string Import(Part p, string geometryFile, Action<ModelDoc2> extra = null)
         {
             if (Reg.ContainsKey(p.Id) && Parts.ContainsKey(p.Id)) return Reg[p.Id];
+            if (Lazy)
+            {
+                string fp;
+                if (!Planned.TryGetValue(p.Id, out fp))
+                {
+                    fp = FileOf(p);
+                    Planned[p.Id] = fp;
+                    Pending[fp] = new RunContext.PendingPartDef { Part = p, Build = extra, GeometryFile = geometryFile };
+                }
+                return fp;
+            }
+            return BuildImport(p, geometryFile, extra);
+        }
+
+        static string BuildImport(Part p, string geometryFile, Action<ModelDoc2> extra)
+        {
             ModelDoc2 m = Sw.LoadGeometry(geometryFile);
             if (extra != null)
             {

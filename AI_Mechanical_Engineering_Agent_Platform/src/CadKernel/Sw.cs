@@ -18,16 +18,20 @@ namespace CadKernel
     /// <summary>SolidWorks API 通用封装 —— 内部单位米(m), 对外接口一律毫米(mm)</summary>
     public static class Sw
     {
+        static CadSession Session { get { return CadSession.Current; } }
+
         public const double MM = 0.001;
-        public static SldWorks App;
-        public static string PartTpl, AsmTpl, TplDir;
+        public static SldWorks App { get { return Session.App; } set { Session.App = value; } }
+        public static string PartTpl { get { return Session.PartTpl; } set { Session.PartTpl = value; } }
+        public static string AsmTpl { get { return Session.AsmTpl; } set { Session.AsmTpl = value; } }
+        public static string TplDir { get { return Session.TplDir; } set { Session.TplDir = value; } }
         public static string MatDb { get { return Env.MaterialDb; } }
         /// <summary>已连接实例的版本号 (RevisionNumber, 如 31.5.0)</summary>
-        public static string Version { get; private set; }
-        public static int? ProcessId { get { try { return swProc?.Id; } catch { return null; } } }
-        public static long? ProcessStartUtcTicks { get { try { return swProc?.StartTime.ToUniversalTime().Ticks; } catch { return null; } } }
-        public static int ForcedCleanupCount { get; private set; }
-        public static bool LastShutdownNormal { get; private set; }
+        public static string Version { get { return Session.Version; } private set { Session.Version = value; } }
+        public static int? ProcessId { get { return Session.ProcessId; } }
+        public static long? ProcessStartUtcTicks { get { return Session.ProcessStartUtcTicks; } }
+        public static int ForcedCleanupCount { get { return Session.ForcedCleanupCount; } private set { Session.ForcedCleanupCount = value; } }
+        public static bool LastShutdownNormal { get { return Session.LastShutdownNormal; } private set { Session.LastShutdownNormal = value; } }
 
         // ---------------- 连接 ----------------
         // 自动化只使用本程序启动的专用 SolidWorks 实例, 通过 ROT 中 "SolidWorks_PID_<pid>" 条目精确连接 ——
@@ -182,11 +186,11 @@ namespace CadKernel
             catch (Exception e) { Console.Error.WriteLine("运行事件写入失败: " + e.Message); }
         }
 
-        static System.Diagnostics.Process swProc;
-        static bool freshScope;
+        static System.Diagnostics.Process swProc { get { return Session.SwProc; } set { Session.SwProc = value; } }
+        static bool freshScope { get { return Session.FreshScope; } set { Session.FreshScope = value; } }
         // 启动即记录内存身份；即使写 .cad 记录失败，也只清理本次真正新建的进程。
-        static int createdPid;
-        static long createdStartTicks;
+        static int createdPid { get { return Session.CreatedPid; } set { Session.CreatedPid = value; } }
+        static long createdStartTicks { get { return Session.CreatedStartTicks; } set { Session.CreatedStartTicks = value; } }
 
         /// <summary>SolidWorks 类型库 (PIA) 名称与版本号, 供只读环境检查使用</summary>
         public static string InteropVersion()
@@ -318,7 +322,9 @@ namespace CadKernel
         /// </summary>
         public static T Guard<T>(string what, int seconds, Func<T> call)
         {
-            var proc = swProc;
+            var sess = Session;
+            var ctx = RunContext.Current;
+            var proc = sess.SwProc;
             const int running = 0, timedOut = 1, completed = 2;
             int state = running;
             var timer = new System.Threading.Timer(_ =>
@@ -326,12 +332,16 @@ namespace CadKernel
                 if (System.Threading.Interlocked.CompareExchange(ref state, timedOut, running) != running) return;
                 try
                 {
-                    if (proc != null && IsOwned(proc))
+                    using (RunContext.Use(ctx))
+                    using (CadSession.Use(sess))
                     {
-                        Log(string.Format("!! {0} 超过 {1} s 未返回 (专用实例 PID {2} 挂起), 结束专用实例", what, seconds, proc.Id));
-                        proc.Kill();
-                        ForcedCleanupCount++;
-                        CleanupEvent(what, "timeout", true, seconds + "s; terminate_owned_process");
+                        if (proc != null && IsOwned(proc))
+                        {
+                            Log(string.Format("!! {0} 超过 {1} s 未返回 (专用实例 PID {2} 挂起), 结束专用实例", what, seconds, proc.Id));
+                            proc.Kill();
+                            ForcedCleanupCount++;
+                            CleanupEvent(what, "timeout", true, seconds + "s; terminate_owned_process");
+                        }
                     }
                 }
                 catch { }
@@ -441,50 +451,56 @@ namespace CadKernel
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
         [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
-        static System.Threading.Timer watchdog;
+        static System.Threading.Timer watchdog { get { return Session.Watchdog; } set { Session.Watchdog = value; } }
         static readonly string[] AUTO_OK = { "SOLIDWORKS CAM 错误" };
 
-        static int swPid;
+        static int swPid { get { return Session.SwPid; } set { Session.SwPid = value; } }
 
         static void StartWatchdog(int pid)
         {
-            swPid = pid;
-            if (watchdog != null) return;
-            watchdog = new System.Threading.Timer(_ =>
+            var sess = Session;
+            var ctx = RunContext.Current;
+            sess.SwPid = pid;
+            if (sess.Watchdog != null) return;
+            sess.Watchdog = new System.Threading.Timer(_ =>
             {
                 try
                 {
-                    if (swProc == null || swProc.Id != swPid || !IsOwned(swProc)) return;
-                    EnumWindows((h, l) =>
+                    using (RunContext.Use(ctx))
+                    using (CadSession.Use(sess))
                     {
-                        uint p; GetWindowThreadProcessId(h, out p);
-                        if (p != (uint)swPid) return true;
-                        var t = new System.Text.StringBuilder(256); GetWindowText(h, t, 256);
-                        bool ok = Array.IndexOf(AUTO_OK, t.ToString()) >= 0;
-                        if (!ok && t.ToString() == "SOLIDWORKS")
+                        if (sess.SwProc == null || sess.SwProc.Id != sess.SwPid || !IsOwned(sess.SwProc)) return;
+                        EnumWindows((h, l) =>
                         {
-                            // 仅限这一条提示 (上一个专用实例尚在退出时启动新实例出现, 无害): 按正文精确匹配, 其它 SOLIDWORKS 消息框一律不动
+                            uint p; GetWindowThreadProcessId(h, out p);
+                            if (p != (uint)sess.SwPid) return true;
+                            var t = new System.Text.StringBuilder(256); GetWindowText(h, t, 256);
+                            bool ok = Array.IndexOf(AUTO_OK, t.ToString()) >= 0;
+                            if (!ok && t.ToString() == "SOLIDWORKS")
+                            {
+                                // 仅限这一条提示 (上一个专用实例尚在退出时启动新实例出现, 无害): 按正文精确匹配, 其它 SOLIDWORKS 消息框一律不动
+                                EnumChildWindows(h, (c, l2) =>
+                                {
+                                    var st = new System.Text.StringBuilder(512); GetWindowText(c, st, 512);
+                                    if (st.ToString().StartsWith("无法生成日志文件。自动恢复将不可使用。")) ok = true;
+                                    return true;
+                                }, IntPtr.Zero);
+                            }
+                            if (!ok) return true;
                             EnumChildWindows(h, (c, l2) =>
                             {
-                                var st = new System.Text.StringBuilder(512); GetWindowText(c, st, 512);
-                                if (st.ToString().StartsWith("无法生成日志文件。自动恢复将不可使用。")) ok = true;
+                                var k = new System.Text.StringBuilder(64); GetClassName(c, k, 64);
+                                var bt = new System.Text.StringBuilder(64); GetWindowText(c, bt, 64);
+                                if (k.ToString() == "Button" && bt.ToString() == "确定")
+                                {
+                                    SendMessage(c, 0x00F5, IntPtr.Zero, IntPtr.Zero);   // BM_CLICK
+                                    Log("[看门狗] 已确认专用实例中的对话框: " + t);
+                                }
                                 return true;
                             }, IntPtr.Zero);
-                        }
-                        if (!ok) return true;
-                        EnumChildWindows(h, (c, l2) =>
-                        {
-                            var k = new System.Text.StringBuilder(64); GetClassName(c, k, 64);
-                            var bt = new System.Text.StringBuilder(64); GetWindowText(c, bt, 64);
-                            if (k.ToString() == "Button" && bt.ToString() == "确定")
-                            {
-                                SendMessage(c, 0x00F5, IntPtr.Zero, IntPtr.Zero);   // BM_CLICK
-                                Log("[看门狗] 已确认专用实例中的对话框: " + t);
-                            }
                             return true;
                         }, IntPtr.Zero);
-                        return true;
-                    }, IntPtr.Zero);
+                    }
                 }
                 catch { }
             }, null, 2000, 2000);
