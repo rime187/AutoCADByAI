@@ -79,5 +79,40 @@ namespace CadTests
             Assert.Equal("工程图", failure.RootElement.GetProperty("stage").GetString());
             Assert.Equal("0x800706BE", failure.RootElement.GetProperty("hresult").GetString());
         }
+
+        [Fact]
+        public void ConnectFailureRetiresNewlyStartedProcessAndResetsState()
+        {
+            var events = new List<string>();
+            Sw.HandleConnectFailure(true, () => events.Add("retire"), () => events.Add("reset"));
+            Assert.Equal(new[] { "retire", "reset" }, events);
+        }
+
+        [Fact]
+        public void ConnectFailureDoesNotRetireReusedProcess()
+        {
+            var events = new List<string>();
+            Sw.HandleConnectFailure(false, () => events.Add("retire"), () => events.Add("reset"));
+            Assert.Equal(new[] { "reset" }, events);
+        }
+
+        [Fact]
+        public void ConnectFailureStillResetsStateWhenRetireThrows()
+        {
+            bool resetCalled = false;
+            Sw.HandleConnectFailure(true, () => throw new IOException("retire boom"), () => resetCalled = true);
+            Assert.True(resetCalled);
+        }
+
+        [Fact]
+        public void MaclessIpAdapterDetectionFlagsOnlyUpNonLoopbackIpAdaptersWithoutMac()
+        {
+            Assert.True(Env.IsMaclessIpAdapter(System.Net.NetworkInformation.OperationalStatus.Up, (System.Net.NetworkInformation.NetworkInterfaceType)53, Array.Empty<byte>(), 1));
+            Assert.True(Env.IsMaclessIpAdapter(System.Net.NetworkInformation.OperationalStatus.Up, System.Net.NetworkInformation.NetworkInterfaceType.Tunnel, null, 2));
+            Assert.False(Env.IsMaclessIpAdapter(System.Net.NetworkInformation.OperationalStatus.Up, System.Net.NetworkInformation.NetworkInterfaceType.Loopback, Array.Empty<byte>(), 2));
+            Assert.False(Env.IsMaclessIpAdapter(System.Net.NetworkInformation.OperationalStatus.Down, (System.Net.NetworkInformation.NetworkInterfaceType)53, Array.Empty<byte>(), 1));
+            Assert.False(Env.IsMaclessIpAdapter(System.Net.NetworkInformation.OperationalStatus.Up, System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211, new byte[] { 0x7A, 0x7D, 0x1A, 0xC9, 0xAB, 0x7D }, 1));
+            Assert.False(Env.IsMaclessIpAdapter(System.Net.NetworkInformation.OperationalStatus.Up, (System.Net.NetworkInformation.NetworkInterfaceType)53, Array.Empty<byte>(), 0));
+        }
     }
 }

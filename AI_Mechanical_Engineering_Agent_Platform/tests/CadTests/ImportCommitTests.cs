@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using CadKernel;
 using Xunit;
 
 namespace CadTests
@@ -11,7 +12,7 @@ namespace CadTests
         public void SuccessfulCommitReplacesGeometryAndJsonTogether()
         {
             using var f = new InputFixture();
-            CadCli.Program.CommitImport(f.Task, f.Stage, "new import");
+            StepImport.CommitImport(f.Task, f.Stage, "new import");
             Assert.Equal("new geometry", File.ReadAllText(Path.Combine(f.Geometry, "new.x_t")));
             Assert.False(File.Exists(Path.Combine(f.Geometry, "old.x_t")));
             Assert.Equal("new import", File.ReadAllText(f.Import));
@@ -25,7 +26,7 @@ namespace CadTests
         public void NewTaskCommitDoesNotRequireOldGeometryOrJson()
         {
             using var f = new InputFixture(oldInput: false);
-            CadCli.Program.CommitImport(f.Task, f.Stage, "new import");
+            StepImport.CommitImport(f.Task, f.Stage, "new import");
             Assert.Equal("new geometry", File.ReadAllText(Path.Combine(f.Geometry, "new.x_t")));
             Assert.Equal("new import", File.ReadAllText(f.Import));
             f.AssertProtected();
@@ -35,7 +36,7 @@ namespace CadTests
         public void FailedOldDirectoryRenameDoesNotFallBackToDeletingOldFiles()
         {
             using var f = new InputFixture();
-            Assert.Throws<IOException>(() => CadCli.Program.CommitImport(f.Task, f.Stage, "new import",
+            Assert.Throws<IOException>(() => StepImport.CommitImport(f.Task, f.Stage, "new import",
                 moveDirectory: (a, b) =>
                 {
                     if (a == f.Geometry) throw new IOException("old directory is locked");
@@ -50,7 +51,7 @@ namespace CadTests
         public void FailedGeometryMoveRestoresOldDirectoryAndJson()
         {
             using var f = new InputFixture();
-            Assert.Throws<IOException>(() => CadCli.Program.CommitImport(f.Task, f.Stage, "new import",
+            Assert.Throws<IOException>(() => StepImport.CommitImport(f.Task, f.Stage, "new import",
                 moveDirectory: (a, b) =>
                 {
                     if (a == f.Stage) throw new IOException("new geometry cannot be moved");
@@ -64,7 +65,7 @@ namespace CadTests
         public void FailedJsonWriteLeavesBothOldInputsUntouched()
         {
             using var f = new InputFixture();
-            Assert.Throws<IOException>(() => CadCli.Program.CommitImport(f.Task, f.Stage, "new import",
+            Assert.Throws<IOException>(() => StepImport.CommitImport(f.Task, f.Stage, "new import",
                 writeText: (p, text) =>
                 {
                     File.WriteAllText(p, "partial new import");
@@ -78,7 +79,7 @@ namespace CadTests
         public void FailedJsonReplacementRestoresBothOldInputs()
         {
             using var f = new InputFixture();
-            Assert.Throws<IOException>(() => CadCli.Program.CommitImport(f.Task, f.Stage, "new import",
+            Assert.Throws<IOException>(() => StepImport.CommitImport(f.Task, f.Stage, "new import",
                 replaceFile: (a, b, old) => throw new IOException("json replacement failed")));
             f.AssertOldInput();
             f.AssertStagedGeometry();
@@ -88,7 +89,7 @@ namespace CadTests
         public void FailureReportedAfterJsonReplacementStillRestoresBothOldInputs()
         {
             using var f = new InputFixture();
-            Assert.Throws<IOException>(() => CadCli.Program.CommitImport(f.Task, f.Stage, "new import",
+            Assert.Throws<IOException>(() => StepImport.CommitImport(f.Task, f.Stage, "new import",
                 replaceFile: (a, b, old) =>
                 {
                     File.Replace(a, b, old);
@@ -102,7 +103,7 @@ namespace CadTests
         public void FailedRollbackRetainsRecoverableOldGeometryAndReportsItsPath()
         {
             using var f = new InputFixture();
-            var error = Assert.Throws<AggregateException>(() => CadCli.Program.CommitImport(f.Task, f.Stage, "new import",
+            var error = Assert.Throws<AggregateException>(() => StepImport.CommitImport(f.Task, f.Stage, "new import",
                 moveDirectory: (a, b) =>
                 {
                     if (a == f.Stage || Path.GetFileName(a).StartsWith(".geometry_backup_", StringComparison.Ordinal))
@@ -121,7 +122,7 @@ namespace CadTests
         public void FailedBackupCleanupDoesNotRollBackSuccessfulCommit()
         {
             using var f = new InputFixture();
-            CadCli.Program.CommitImport(f.Task, f.Stage, "new import",
+            StepImport.CommitImport(f.Task, f.Stage, "new import",
                 deleteDirectory: p => throw new IOException("backup cleanup failed"));
             string backup = Assert.Single(Directory.GetDirectories(f.Task, ".geometry_backup_*"));
             f.AssertOldGeometry(backup);
@@ -134,7 +135,7 @@ namespace CadTests
         public void StageOutsideNamedTaskIsRejectedBeforeAnyInputChange()
         {
             using var f = new InputFixture();
-            Assert.Throws<ArgumentException>(() => CadCli.Program.CommitImport(f.Task,
+            Assert.Throws<ArgumentException>(() => StepImport.CommitImport(f.Task,
                 Path.Combine(f.Root, ".geometry_importing"), "new import"));
             f.AssertOldInput();
             f.AssertStagedGeometry();

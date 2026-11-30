@@ -61,15 +61,32 @@ namespace CadKernel
         public static List<Interf> Detect(AssemblyDoc a, bool topLevel)
         {
             InterferenceDetectionMgr idm = a.InterferenceDetectionManager;
-            idm.TreatCoincidenceAsInterference = false;
-            idm.TreatSubAssembliesAsComponents = topLevel;
-            idm.IncludeMultibodyPartInterferences = false;
-            idm.MakeInterferingPartsTransparent = false;
-            idm.UseTransform = false;
-            var list = new List<Interf>();
-            foreach (object o in (object[])idm.GetInterferences() ?? new object[0]) list.Add(Describe((Interference)o));
-            idm.Done();
-            return list;
+            try
+            {
+                idm.TreatCoincidenceAsInterference = false;
+                idm.TreatSubAssembliesAsComponents = topLevel;
+                idm.IncludeMultibodyPartInterferences = false;
+                idm.MakeInterferingPartsTransparent = false;
+                idm.UseTransform = false;
+                var list = new List<Interf>();
+                foreach (object o in (object[])idm.GetInterferences() ?? new object[0]) list.Add(Describe((Interference)o));
+                return list;
+            }
+            finally { idm.Done(); }
+        }
+
+        /// <summary>快速统计装配体当前位姿下的干涉处数 (重合面不计; 用于多角度运动学校核等无须明细的场景)。</summary>
+        public static int InterferenceCount(AssemblyDoc a, bool ignoreHiddenBodies = true)
+        {
+            InterferenceDetectionMgr idm = a.InterferenceDetectionManager;
+            try
+            {
+                idm.TreatCoincidenceAsInterference = false;
+                idm.IgnoreHiddenBodies = ignoreHiddenBodies;
+                object[] r = (object[])idm.GetInterferences();
+                return r == null ? 0 : r.Length;
+            }
+            finally { idm.Done(); }
         }
 
         /// <summary>

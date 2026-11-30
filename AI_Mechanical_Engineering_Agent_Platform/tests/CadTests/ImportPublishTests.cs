@@ -16,7 +16,7 @@ namespace CadTests
             using var f = new Fixture();
             var model = Model();
             model.Warnings.Add(warning);
-            Assert.Contains(CadCli.Program.ValidateAndCommitImport(f.Task, f.Stage, model), p => p.Contains(warning));
+            Assert.Contains(StepImport.ValidateAndCommitImport(f.Task, f.Stage, model), p => p.Contains(warning));
             f.AssertOldInput();
         }
 
@@ -26,7 +26,7 @@ namespace CadTests
             using var f = new Fixture();
             var model = Model();
             model.Parts[0].Model.File = "geometry/old.x_t";
-            Assert.NotEmpty(CadCli.Program.ValidateAndCommitImport(f.Task, f.Stage, model));
+            Assert.NotEmpty(StepImport.ValidateAndCommitImport(f.Task, f.Stage, model));
             f.AssertOldInput();
         }
 
@@ -34,7 +34,7 @@ namespace CadTests
         public void ValidStagedModelIsCommittedByTheSameEntryPoint()
         {
             using var f = new Fixture();
-            Assert.Empty(CadCli.Program.ValidateAndCommitImport(f.Task, f.Stage, Model()));
+            Assert.Empty(StepImport.ValidateAndCommitImport(f.Task, f.Stage, Model()));
             Assert.Equal("new geometry", File.ReadAllText(Path.Combine(f.Task, "geometry", "new.x_t")));
             Assert.False(File.Exists(Path.Combine(f.Task, "geometry", "old.x_t")));
             Assert.Empty(ImportModel.Load(f.Task).Warnings);

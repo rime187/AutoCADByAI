@@ -1,6 +1,5 @@
 using System;
 using SolidWorks.Interop.sldworks;
-using SolidWorks.Interop.swconst;
 using CadKernel;
 
 namespace CadLibrary
@@ -18,10 +17,7 @@ namespace CadLibrary
 
         public static Feature Paint(Feature f, double[] c)
         {
-            if (f != null)
-                f.SetMaterialPropertyValues2(new double[] { c[0], c[1], c[2], 1, 1, 0.45, 0.35, 0, 0 },
-                    (int)swInConfigurationOpts_e.swThisConfiguration, null);
-            return f;
+            return Sw.PaintFeature(f, c);
         }
 
         /// <summary>

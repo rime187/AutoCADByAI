@@ -130,42 +130,6 @@ namespace CadKernel
             return bad;
         }
 
-        /// <summary>
-        /// 刷新装配体引用: 零件单独重建 (如 buy2) 后, 新文件的内部 ID 与装配体中记录的不一致 (IdMismatch),
-        /// 用户打开时特征树出现红叉/黄色感叹号。按 紧固件组 → 模块 → 总装 的顺序打开、重建、保存, 装配体即记录新 ID。
-        /// </summary>
-        public static void Refresh(string filter)
-        {
-            Sw.Head("刷新装配体引用");
-            Func<string, int> rank = p => p.Contains(@"\00_标准件\") ? 0 : 1;
-            var asms = Cat.Reg.Values.Where(p => p.EndsWith(".SLDASM", StringComparison.OrdinalIgnoreCase) && File.Exists(p))
-                                     .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(rank).ThenBy(p => p).ToList();
-            if (filter != null) asms = asms.Where(p => p.Contains(filter)).ToList();
-            int nFix = 0, nFail = 0;
-            foreach (string p in asms)
-            {
-                Sw.CloseAll();
-                Sw.Recycle(5.0);
-                int err = 0, warn = 0;
-                var opt = (int)(swOpenDocOptions_e.swOpenDocOptions_Silent | swOpenDocOptions_e.swOpenDocOptions_OverrideDefaultLoadLightweight);
-                ModelDoc2 m = Sw.App.OpenDoc6(p, (int)swDocumentTypes_e.swDocASSEMBLY, opt, "", ref err, ref warn);
-                if (m == null) { Sw.Log("!! 打不开 " + Rel(p)); nFail++; continue; }
-                if ((warn & (int)swFileLoadWarning_e.swFileLoadWarning_ReadOnly) != 0) { Sw.Log("!! 只读 (被其他程序占用), 跳过: " + Rel(p)); nFail++; Sw.App.CloseDoc(m.GetTitle()); continue; }
-                bool stale = (warn & ((int)swFileLoadWarning_e.swFileLoadWarning_IdMismatch | (int)swFileLoadWarning_e.swFileLoadWarning_NeedsRegen)) != 0;
-                if (stale)
-                {
-                    // 只重建顶层再保存: 全部重建会把内存中的零件重建戳也更新, 而零件文件未存 → 再打开仍报 NeedsRegen (实测)
-                    m.ForceRebuild3(true);
-                    int e = 0, w = 0;
-                    bool ok = m.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref e, ref w);
-                    Sw.Log(string.Format("{0} {1}  (加载警告 {2})", ok && e == 0 ? "已刷新" : "!! 保存失败 err=" + e, Path.GetFileName(p), WarnText(warn)));
-                    if (ok && e == 0) nFix++; else nFail++;
-                }
-                Sw.App.CloseDoc(m.GetTitle());
-            }
-            Sw.Log(string.Format("刷新完成: 装配体 {0} 个, 刷新 {1}, 失败 {2}", asms.Count, nFix, nFail));
-        }
-
         static string Rel(string p) { return Run.Rel(p); }
 
         static string WarnText(int w)

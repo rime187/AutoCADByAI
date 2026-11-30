@@ -543,20 +543,11 @@ namespace CadKernel
                 {
                     var surface = (Surface)face.GetSurface();
                     if (!surface.IsCylinder()) continue;
-                    var cylinder = (double[])surface.CylinderParams;
-                    var uv = (double[])face.GetUVBounds();
-                    if (cylinder.Length != 7 || cylinder.Any(x => !double.IsFinite(x)) || cylinder[6] <= 0 || uv.Length != 4 || uv.Any(x => !double.IsFinite(x)))
-                        throw new IOException("圆柱面参数无效");
-                    var sample = (double[])surface.Evaluate((uv[0] + uv[1]) / 2, (uv[2] + uv[3]) / 2, 1, 1);
-                    if (sample == null || sample.Length != 15 || sample.Any(x => !double.IsFinite(x))) throw new IOException("无法读取圆柱面点/法向");
+                    if (!Geom.TryIsConcaveCylinder(face, surface, out bool isConcave, out double[] cylinder, out string cylinderError))
+                        throw new IOException(cylinderError);
+                    if (!isConcave) continue; // 外圆柱, 不计为孔。
                     double axisLength = Math.Sqrt(cylinder[3] * cylinder[3] + cylinder[4] * cylinder[4] + cylinder[5] * cylinder[5]);
-                    if (axisLength == 0) throw new IOException("圆柱轴向为零");
                     var axis = new[] { cylinder[3] / axisLength, cylinder[4] / axisLength, cylinder[5] / axisLength };
-                    var radial = new[] { sample[0] - cylinder[0], sample[1] - cylinder[1], sample[2] - cylinder[2] };
-                    double projection = Enumerable.Range(0, 3).Sum(i => radial[i] * axis[i]);
-                    double orientation = Enumerable.Range(0, 3).Sum(i => (radial[i] - projection * axis[i]) * sample[12 + i]) * (face.FaceInSurfaceSense() ? -1 : 1);
-                    if (Math.Abs(orientation) < 1e-12) throw new IOException("圆柱面朝向不明确");
-                    if (orientation > 0) continue; // 外圆柱, 不计为孔。
                     if (Math.Abs(axis[0]) > 1e-8 || Math.Abs(axis[1]) > 1e-8) throw new IOException("孔位读回尚未覆盖非 Z 向圆柱孔");
                     var ends = new List<double[]>();
                     foreach (Edge edge in (object[])face.GetEdges() ?? throw new IOException("孔壁缺少边界"))

@@ -279,11 +279,8 @@ namespace CadProjects.PlanetaryGear
             ModelDoc2 probe = Sw.Open(Cat.P("SUN"));
             right = Sw.Planes(probe)[2].Name;
             Sw.CloseAll();
-            ModelDoc2 md = Sw.Open(asmPath);
-            Sw.Activate(md);                                     // SelectByID2 / AddMate5 作用于活动文档
-            AssemblyDoc ad = (AssemblyDoc)md;
-            var name = Path.GetFileNameWithoutExtension(asmPath);
-            var comps = ((object[])ad.GetComponents(true)).Cast<Component2>().ToList();
+            MateAsm asm = MateAsm.Attach(asmPath);
+            var comps = asm.TopComponents();
             Component2 S = comps.Single(c => c.Name2.StartsWith("PG-001")), K = comps.Single(c => c.Name2.StartsWith("PG-004")),
                        R = comps.Single(c => c.Name2.StartsWith("PG-003"));
             var P = comps.Where(c => c.Name2.StartsWith("PG-002")).OrderBy(c => int.Parse(c.Name2.Substring(c.Name2.LastIndexOf('-') + 1))).ToList();
@@ -297,19 +294,12 @@ namespace CadProjects.PlanetaryGear
             sb.AppendLine("|---:|---:|---:|---:|---:|---:|");
             double worst = 0; int itfTotal = 0;
             var extraTurns = new List<string>();
+            var pair = new[] { asm.In(S, right, "PLANE"), asm.In(R, right, "PLANE") };
             foreach (double deg in ANGLES)
             {
-                md.ClearSelection2(true);
-                if (!md.Extension.SelectByID2(right + "@" + S.Name2 + "@" + name, "PLANE", 0, 0, 0, false, 1, null, 0) ||
-                    !md.Extension.SelectByID2(right + "@" + R.Name2 + "@" + name, "PLANE", 0, 0, 0, true, 1, null, 0))
-                    throw new Exception("选择太阳轮/齿圈基准面失败: " + right + "@" + S.Name2 + "@" + name);
-                int err;
-                double r = deg * Math.PI / 180;
-                if (deg == 0) ad.AddMate5((int)swMateType_e.swMateCOINCIDENT, (int)swMateAlign_e.swMateAlignALIGNED, false, 0, 0, 0, 1, 1, 0, 0, 0, false, false, 0, out err);
-                else ad.AddMate5((int)swMateType_e.swMateANGLE, (int)swMateAlign_e.swMateAlignCLOSEST, false, 0, 0, 0, 1, 1, r, r, r, false, false, 0, out err);
-                md.ClearSelection2(true);
-                md.EditRebuild3();
-                if (err != (int)swAddMateError_e.swAddMateError_NoError) throw new Exception("临时配合失败 err=" + err);   // NoError = 1, 不是 0
+                if (deg == 0) asm.Mate(swMateType_e.swMateCOINCIDENT, pair, null, (int)swMateAlign_e.swMateAlignALIGNED);
+                else asm.Mate(swMateType_e.swMateANGLE, pair, null, angleRad: deg * Math.PI / 180);
+                asm.Doc.EditRebuild3();
                 double s = MateAsm.AngleZ(S), c = MateAsm.AngleZ(K);
                 var spins = new List<double>(); var orbits = new List<double>();
                 for (int i = 0; i < P.Count; i++)
@@ -320,22 +310,13 @@ namespace CadProjects.PlanetaryGear
                 int turns; double ec, ep;
                 double e = Residual(-deg, s, c, spins, orbits, out turns, out ec, out ep);
                 if (turns != 0) extraTurns.Add(string.Format("驱动到 {0:F0}° 时太阳轮实际转到 {1:F0}° (相差 {2} 圈)", 0.0 - deg, 360.0 * turns - deg, turns));
-                int n = Interferences(ad);
+                int n = Checks.InterferenceCount(asm.Asm);
                 worst = Math.Max(worst, e); itfTotal += n;
                 sb.AppendLine(string.Format("| {0:F3} | {1:F3} | {2:F3} | {3:F3} | {4:F5} | {5} |", s, c, MateAsm.Wrap(ec), MateAsm.Wrap(ep), e, n));
                 Sw.Log(string.Format("太阳轮 {0,8:F3}°  行星架 {1,8:F3}° (理论 {2,8:F3})  最大残差 {3:F5}°  干涉 {4}", s, c, MateAsm.Wrap(ec), e, n));
-                // 删除本次临时配合 (配合文件夹末尾)
-                Feature last = null;
-                for (Feature f = (Feature)md.FirstFeature(); f != null; f = (Feature)f.GetNextFeature())
-                    if (f.GetTypeName2() == "MateGroup")
-                        for (Feature sf = (Feature)f.GetFirstSubFeature(); sf != null; sf = (Feature)sf.GetNextSubFeature()) last = sf;
-                md.ClearSelection2(true);
-                last.Select2(false, 0);
-                md.Extension.DeleteSelection2(0);
-                md.ClearSelection2(true);
-                md.EditRebuild3();
+                asm.DeleteLastMate();
             }
-            Sw.CloseAll();    // 不保存: 校核不改变装配体
+            asm.Close();    // 不保存: 校核不改变装配体
             if (extraTurns.Count > 0)
             {
                 sb.AppendLine();
@@ -366,16 +347,6 @@ namespace CadProjects.PlanetaryGear
                 if (e < best) { best = e; turns = k; ec = eck; ep = epk; }
             }
             return best;
-        }
-
-        static int Interferences(AssemblyDoc a)
-        {
-            InterferenceDetectionMgr idm = a.InterferenceDetectionManager;
-            idm.TreatCoincidenceAsInterference = false;
-            idm.IgnoreHiddenBodies = true;
-            object[] r = (object[])idm.GetInterferences();
-            idm.Done();
-            return r == null ? 0 : r.Length;
         }
 
         public override void ConfigureDrawings()

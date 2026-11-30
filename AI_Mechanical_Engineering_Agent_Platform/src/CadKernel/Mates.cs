@@ -35,6 +35,22 @@ namespace CadKernel
             return new MateAsm(file, md);
         }
 
+        /// <summary>打开并激活已有装配体以进行配合读写或运动学校核 (SelectByID2 / AddMate5 作用于活动文档)</summary>
+        public static MateAsm Attach(string file)
+        {
+            ModelDoc2 md = Sw.Open(file);
+            Sw.Activate(md);
+            return new MateAsm(file, md);
+        }
+
+        /// <summary>顶层零部件列表</summary>
+        public List<Component2> TopComponents()
+        {
+            var r = new List<Component2>();
+            foreach (object o in (object[])Asm.GetComponents(true) ?? new object[0]) r.Add((Component2)o);
+            return r;
+        }
+
         public Component2 Add(string partPath, Xf xf)
         {
             Component2 c = (Component2)Asm.AddComponent5(partPath, 0, "", false, "", xf.Tx * Sw.MM, xf.Ty * Sw.MM, xf.Tz * Sw.MM);
@@ -112,6 +128,19 @@ namespace CadKernel
         {
             Feature m = Mates().Find(q => q.Name == name);
             if (m == null) throw new Exception("找不到配合: " + name);
+            DeleteMateFeature(m);
+        }
+
+        /// <summary>删除配合文件夹中最后一个配合并重建 (用于临时驱动配合清理)</summary>
+        public void DeleteLastMate()
+        {
+            var all = Mates();
+            if (all.Count == 0) throw new Exception("装配体中没有可删除的配合");
+            DeleteMateFeature(all[all.Count - 1]);
+        }
+
+        void DeleteMateFeature(Feature m)
+        {
             Doc.ClearSelection2(true);
             m.Select2(false, 0);
             Doc.Extension.DeleteSelection2(0);

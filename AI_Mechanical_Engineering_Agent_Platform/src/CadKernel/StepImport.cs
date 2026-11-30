@@ -659,5 +659,103 @@ namespace CadKernel
                 }
             return r;
         }
+
+        /// <summary>先校验暂存数据, 只有完整性通过才替换正式输入; 不连接 SolidWorks。</summary>
+        public static List<string> ValidateAndCommitImport(string taskDir, string stage, ImportModel model)
+        {
+            var problems = model.Validate(taskDir, stage);
+            if (problems.Count == 0) CommitImport(taskDir, stage, model.ToJson());
+            return problems;
+        }
+
+        /// <summary>
+        /// 一起提交 geometry/ 与 import.json: 新 JSON 先完整写入暂存文件, 旧几何只改名备份 (改名失败绝不删旧文件)。
+        /// 提交失败时恢复旧数据; 回滚失败则保留唯一备份并报告位置。成功后的备份清理失败不再触发回滚。
+        /// 委托只供纯文件系统故障测试; 默认目录移动与文件替换重试 10 次、间隔 1 秒。
+        /// </summary>
+        public static void CommitImport(string taskDir, string fresh, string json,
+            Action<string, string> moveDirectory = null, Action<string, string> writeText = null,
+            Action<string, string, string> replaceFile = null, Action<string> deleteDirectory = null)
+        {
+            taskDir = Path.GetFullPath(taskDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            fresh = Path.GetFullPath(fresh).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string target = Path.Combine(taskDir, "geometry"), import = Path.Combine(taskDir, ImportModel.FileName);
+            if (!string.Equals(fresh, Path.Combine(taskDir, ".geometry_importing"), StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("几何暂存目录必须是指定任务目录下的 .geometry_importing", nameof(fresh));
+            if (!Directory.Exists(taskDir) || !Directory.Exists(fresh)) throw new DirectoryNotFoundException("缺少任务目录或暂存几何目录");
+            string stamp = Guid.NewGuid().ToString("N");
+            string backup = Path.Combine(taskDir, ".geometry_backup_" + stamp);
+            string stagedJson = Path.Combine(taskDir, ".import_importing_" + stamp + ".json");
+            string backupJson = Path.Combine(taskDir, ".import_backup_" + stamp + ".json");
+            bool hadGeometry = Directory.Exists(target), hadImport = File.Exists(import);
+            void Retry(Action act)
+            {
+                for (int i = 1; ; i++)
+                {
+                    try { act(); return; }
+                    catch (IOException) when (i < 10) { System.Threading.Thread.Sleep(1000); }
+                    catch (UnauthorizedAccessException) when (i < 10) { System.Threading.Thread.Sleep(1000); }
+                }
+            }
+            moveDirectory ??= (a, b) => Retry(() => Directory.Move(a, b));
+            writeText ??= (p, text) => File.WriteAllText(p, text, new UTF8Encoding(false));
+            replaceFile ??= (a, b, old) => Retry(() => File.Replace(a, b, old));
+            deleteDirectory ??= p => Retry(() => Directory.Delete(p, true));
+            // 所有目录操作都限定在调用方明确给出的任务目录内, 包括清理与回滚。
+            void Move(string a, string b)
+            {
+                CheckChild(a); CheckChild(b); moveDirectory(a, b);
+            }
+            void CheckChild(string p)
+            {
+                if (!string.Equals(Path.GetDirectoryName(Path.GetFullPath(p)), taskDir, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("拒绝操作任务目录以外的路径: " + p);
+            }
+            try
+            {
+                writeText(stagedJson, json);       // 写失败时旧 geometry/ 与 import.json 均未动
+                if (hadGeometry) Move(target, backup);
+                Move(fresh, target);
+                if (hadImport) replaceFile(stagedJson, import, backupJson);
+                else File.Move(stagedJson, import);
+            }
+            catch (Exception commitError)
+            {
+                var errors = new List<Exception> { commitError };
+                // 也处理文件替换已经完成、随后报告失败的情况; 新 JSON 写入失败不会碰旧 JSON。
+                if (File.Exists(backupJson))
+                {
+                    try
+                    {
+                        if (File.Exists(import)) Retry(() => File.Replace(backupJson, import, null));
+                        else File.Move(backupJson, import);
+                    }
+                    catch (Exception e) { errors.Add(e); }
+                }
+                else if (!hadImport && !File.Exists(stagedJson) && File.Exists(import))
+                    try { File.Delete(import); } catch (Exception e) { errors.Add(e); }
+                try
+                {
+                    if (Directory.Exists(backup))
+                    {
+                        if (Directory.Exists(target)) Move(target, fresh);  // 保留新几何, 不逐文件删除
+                        Move(backup, target);
+                    }
+                    else if (!hadGeometry && Directory.Exists(target) && !Directory.Exists(fresh)) Move(target, fresh);
+                }
+                catch (Exception e) { errors.Add(e); }
+                if (errors.Count > 1)
+                    throw new AggregateException("导入提交失败且回滚未完成; 保留的数据位于: " + backup + "; " + backupJson + "; " + fresh + "; " + stagedJson, errors);
+                throw;
+            }
+            // 新数据已经提交成功。清理失败只报告路径, 不回滚已提交的数据。
+            if (Directory.Exists(backup))
+            {
+                try { CheckChild(backup); deleteDirectory(backup); }
+                catch { Console.WriteLine("  (旧几何备份未能删除: " + backup + ")"); }
+            }
+            if (File.Exists(backupJson))
+                try { File.Delete(backupJson); } catch { Console.WriteLine("  (旧导入数据备份未能删除: " + backupJson + ")"); }
+        }
     }
 }

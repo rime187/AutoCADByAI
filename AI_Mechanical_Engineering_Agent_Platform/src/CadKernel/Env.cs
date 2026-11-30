@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Net.NetworkInformation;
 using System.Text.Json;
 
 namespace CadKernel
@@ -52,6 +54,39 @@ namespace CadKernel
                 return string.IsNullOrWhiteSpace(v) ? null : v;
             }
             catch { return null; }
+        }
+
+        /// <summary>
+        /// 判定网卡是否为“活跃、非环回、绑定了 IP 但无 MAC 地址”的三层 TUN 虚拟网卡 (如 Wintun / Tailscale / Clash TUN)。
+        /// 实测 (2026-11-18): SolidWorks 2023 启动线程 (SLDMFCU.dll) 查 WMI Win32_NetworkAdapterConfiguration (IPEnabled=TRUE)
+        /// 遇空 MACAddress 会死循环调用 fastprox.dll, 内存以 ~150 MB/s 暴涨直至拖垮系统。
+        /// </summary>
+        internal static bool IsMaclessIpAdapter(OperationalStatus status, NetworkInterfaceType type, byte[] macBytes, int unicastCount)
+        {
+            return status == OperationalStatus.Up
+                && type != NetworkInterfaceType.Loopback
+                && unicastCount > 0
+                && (macBytes == null || macBytes.Length == 0);
+        }
+
+        /// <summary>返回本机当前活跃的无 MAC 三层虚拟网卡列表 (只读, 不启动 SolidWorks)。</summary>
+        public static List<string> ActiveMaclessIpAdapters()
+        {
+            var found = new List<string>();
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    int ipCount = 0;
+                    try { ipCount = ni.GetIPProperties().UnicastAddresses.Count; } catch { }
+                    byte[] mac = null;
+                    try { mac = ni.GetPhysicalAddress()?.GetAddressBytes(); } catch { }
+                    if (IsMaclessIpAdapter(ni.OperationalStatus, ni.NetworkInterfaceType, mac, ipCount))
+                        found.Add(string.IsNullOrWhiteSpace(ni.Description) ? ni.Name : ni.Name + " (" + ni.Description + ")");
+                }
+            }
+            catch { }
+            return found;
         }
 
         /// <summary>自 start 向上查找含 AutoCADByAI.sln 的目录 (平台根)</summary>

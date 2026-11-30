@@ -42,22 +42,41 @@ namespace CadKernel
 
         static SldWorks FromPid(int pid)
         {
-            System.Runtime.InteropServices.ComTypes.IRunningObjectTable rot;
-            if (GetRunningObjectTable(0, out rot) != 0) return null;
-            System.Runtime.InteropServices.ComTypes.IEnumMoniker en;
-            rot.EnumRunning(out en);
-            var mk = new System.Runtime.InteropServices.ComTypes.IMoniker[1];
-            while (en.Next(1, mk, IntPtr.Zero) == 0)
+            System.Runtime.InteropServices.ComTypes.IRunningObjectTable rot = null;
+            System.Runtime.InteropServices.ComTypes.IEnumMoniker en = null;
+            try
             {
-                System.Runtime.InteropServices.ComTypes.IBindCtx ctx; CreateBindCtx(0, out ctx);
-                string name; mk[0].GetDisplayName(ctx, null, out name);
-                if (RotPid(name) == pid)
+                if (GetRunningObjectTable(0, out rot) != 0 || rot == null) return null;
+                rot.EnumRunning(out en);
+                if (en == null) return null;
+                var mk = new System.Runtime.InteropServices.ComTypes.IMoniker[1];
+                while (en.Next(1, mk, IntPtr.Zero) == 0)
                 {
-                    object o; rot.GetObject(mk[0], out o);
-                    return o as SldWorks;
+                    System.Runtime.InteropServices.ComTypes.IBindCtx ctx = null;
+                    try
+                    {
+                        CreateBindCtx(0, out ctx);
+                        string name; mk[0].GetDisplayName(ctx, null, out name);
+                        if (RotPid(name) == pid)
+                        {
+                            object o; rot.GetObject(mk[0], out o);
+                            return o as SldWorks;
+                        }
+                    }
+                    finally
+                    {
+                        if (ctx != null && Marshal.IsComObject(ctx)) try { Marshal.ReleaseComObject(ctx); } catch { }
+                        if (mk[0] != null && Marshal.IsComObject(mk[0])) try { Marshal.ReleaseComObject(mk[0]); } catch { }
+                        mk[0] = null;
+                    }
                 }
+                return null;
             }
-            return null;
+            finally
+            {
+                if (en != null && Marshal.IsComObject(en)) try { Marshal.ReleaseComObject(en); } catch { }
+                if (rot != null && Marshal.IsComObject(rot)) try { Marshal.ReleaseComObject(rot); } catch { }
+            }
         }
 
         /// <summary>ROT 显示名中的 PID ("!SolidWorks_PID_1234" → 1234), 不是该格式返回 -1。按整数比较: PID 123 不能匹配 1234</summary>
@@ -169,6 +188,27 @@ namespace CadKernel
         static int createdPid;
         static long createdStartTicks;
 
+        /// <summary>SolidWorks 类型库 (PIA) 名称与版本号, 供只读环境检查使用</summary>
+        public static string InteropVersion()
+        {
+            var asm = typeof(SldWorks).Assembly.GetName();
+            return asm.Name + " " + asm.Version;
+        }
+
+        /// <summary>本次 Connect 新启动专用进程但在后续校验失败时, 负责安全退出新建进程并重置状态, 不覆盖原始异常。</summary>
+        internal static void HandleConnectFailure(bool startedNew, Action retire, Action reset)
+        {
+            try
+            {
+                if (startedNew) retire?.Invoke();
+            }
+            catch { }
+            finally
+            {
+                reset?.Invoke();
+            }
+        }
+
         public static void Connect(bool fresh = false)
         {
             Directory.CreateDirectory(Run.StateDir);
@@ -176,6 +216,7 @@ namespace CadKernel
             if (fresh) { freshScope = true; swProc = null; createdPid = 0; createdStartTicks = 0; }
             var previousPids = fresh ? System.Diagnostics.Process.GetProcessesByName("SLDWORKS").Select(p => p.Id).ToHashSet() : null;
             var proc = fresh ? null : Owned();
+            bool startedNew = false;
             if (fresh)
             {
                 ForcedCleanupCount = 0;
@@ -188,49 +229,64 @@ namespace CadKernel
                 Retire(proc, 60000);
                 proc = null;
             }
-            if (proc == null)
+            try
             {
-                // UseShellExecute: 专用实例不继承本进程的标准输出句柄。否则 SolidWorks 比 cad 活得久, 一直占着调用方
-                // 重定向输出的管道, 以管道读取输出的调用方 (PowerShell *>、自动化工具) 永远等不到结束 (2026-10-10 实测)
-                proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(SW_EXE) { UseShellExecute = true });
-                if (proc == null) throw new Exception("无法启动 SolidWorks: " + SW_EXE);
-                if (fresh && previousPids.Contains(proc.Id)) throw new InvalidOperationException("启动结果指向已有 SolidWorks PID，拒绝连接");
+                if (proc == null)
+                {
+                    var tunAdapters = Env.ActiveMaclessIpAdapters();
+                    if (tunAdapters.Count > 0)
+                        Log("!! 警告: 检测到活跃无 MAC 虚拟网卡 [" + string.Join(", ", tunAdapters)
+                            + "], SolidWorks 2023 启动 WMI 查询会触发 ~150 MB/s 内存泄漏; 请先断开 Tailscale / 关闭代理 TUN 模式改用系统代理");
+                    // UseShellExecute: 专用实例不继承本进程的标准输出句柄。否则 SolidWorks 比 cad 活得久, 一直占着调用方
+                    // 重定向输出的管道, 以管道读取输出的调用方 (PowerShell *>、自动化工具) 永远等不到结束 (2026-10-10 实测)
+                    proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(SW_EXE) { UseShellExecute = true });
+                    if (proc == null) throw new Exception("无法启动 SolidWorks: " + SW_EXE);
+                    if (fresh && previousPids.Contains(proc.Id)) throw new InvalidOperationException("启动结果指向已有 SolidWorks PID，拒绝连接");
+                    startedNew = true;
+                    swProc = proc;
+                    createdPid = proc.Id; createdStartTicks = proc.StartTime.ToUniversalTime().Ticks;
+                    File.WriteAllText(PidFile, Stamp(proc.Id, proc.StartTime.ToUniversalTime()));
+                    Log("启动专用 SolidWorks 实例 PID " + proc.Id);
+                }
                 swProc = proc;
-                createdPid = proc.Id; createdStartTicks = proc.StartTime.ToUniversalTime().Ticks;
-                File.WriteAllText(PidFile, Stamp(proc.Id, proc.StartTime.ToUniversalTime()));
-                Log("启动专用 SolidWorks 实例 PID " + proc.Id);
+                int pid = proc.Id;
+                for (int i = 0; i < 180 && App == null; i++)
+                {
+                    App = FromPid(pid);
+                    if (App == null) System.Threading.Thread.Sleep(2000);
+                }
+                if (App == null) throw new Exception("无法连接专用 SolidWorks 实例 PID " + pid);
+                if (App.GetProcessID() != pid || !IsOwned(proc))
+                {
+                    App = null;
+                    throw new InvalidOperationException("COM 实例身份与新建进程记录不符");
+                }
+                if (!string.Equals(Path.GetFullPath(proc.MainModule.FileName), Path.GetFullPath(SW_EXE), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("专用实例可执行文件身份不符");
+                App.Visible = true;
+                if (File.Exists(ImportPrefFile)) { RestoreImportPrefs(); Log("上次导入中途退出: 已恢复导入相关用户选项"); }
+                RestoreExportPrefs();
+                // "输入尺寸值" 会在程序标注尺寸时弹出修改框, 运行期间关闭; 这是用户级选项 (用户自己的 SolidWorks 也读它),
+                // 原值记录在 .cad\sw_pref_orig.txt, 程序结束时 (Disconnect) 恢复并删除记录; 上次异常退出未恢复时沿用旧记录。
+                if (!File.Exists(PrefFile)) File.WriteAllText(PrefFile, App.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate).ToString());
+                App.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate, false);
+                if (App.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate)) throw new IOException("关闭输入尺寸提示失败");
+                PartTpl = App.GetUserPreferenceStringValue((int)swUserPreferenceStringValue_e.swDefaultTemplatePart);
+                AsmTpl = App.GetUserPreferenceStringValue((int)swUserPreferenceStringValue_e.swDefaultTemplateAssembly);
+                TplDir = Path.GetDirectoryName(PartTpl);
+                Version = App.RevisionNumber();
+                if (Run.Dir != null) { Run.Manifest.SolidWorks = Version; Run.Save(); }
+                Log("已连接 SolidWorks " + Version + " (专用实例 PID " + pid + ")");
+                RuntimeEvents.Record("Connect", "connected", message: Version);
+                StartWatchdog(pid);
             }
-            swProc = proc;
-            int pid = proc.Id;
-            for (int i = 0; i < 180 && App == null; i++)
+            catch
             {
-                App = FromPid(pid);
-                if (App == null) System.Threading.Thread.Sleep(2000);
+                HandleConnectFailure(startedNew,
+                    () => { if (App != null) { try { RestoreDimensionPref(); } catch { } } Retire(proc, 15000); },
+                    () => { App = null; swProc = null; if (fresh) freshScope = false; });
+                throw;
             }
-            if (App == null) throw new Exception("无法连接专用 SolidWorks 实例 PID " + pid);
-            if (App.GetProcessID() != pid || !IsOwned(proc))
-            {
-                App = null;
-                throw new InvalidOperationException("COM 实例身份与新建进程记录不符");
-            }
-            if (!string.Equals(Path.GetFullPath(proc.MainModule.FileName), Path.GetFullPath(SW_EXE), StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("专用实例可执行文件身份不符");
-            App.Visible = true;
-            if (File.Exists(ImportPrefFile)) { RestoreImportPrefs(); Log("上次导入中途退出: 已恢复导入相关用户选项"); }
-            RestoreExportPrefs();
-            // "输入尺寸值" 会在程序标注尺寸时弹出修改框, 运行期间关闭; 这是用户级选项 (用户自己的 SolidWorks 也读它),
-            // 原值记录在 .cad\sw_pref_orig.txt, 程序结束时 (Disconnect) 恢复并删除记录; 上次异常退出未恢复时沿用旧记录。
-            if (!File.Exists(PrefFile)) File.WriteAllText(PrefFile, App.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate).ToString());
-            App.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate, false);
-            if (App.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swInputDimValOnCreate)) throw new IOException("关闭输入尺寸提示失败");
-            PartTpl = App.GetUserPreferenceStringValue((int)swUserPreferenceStringValue_e.swDefaultTemplatePart);
-            AsmTpl = App.GetUserPreferenceStringValue((int)swUserPreferenceStringValue_e.swDefaultTemplateAssembly);
-            TplDir = Path.GetDirectoryName(PartTpl);
-            Version = App.RevisionNumber();
-            if (Run.Dir != null) { Run.Manifest.SolidWorks = Version; Run.Save(); }
-            Log("已连接 SolidWorks " + Version + " (专用实例 PID " + pid + ")");
-            RuntimeEvents.Record("Connect", "connected", message: Version);
-            StartWatchdog(pid);
         }
 
         static string PrefFile { get { return Path.Combine(Run.StateDir, "sw_pref_orig.txt"); } }
@@ -756,6 +812,14 @@ namespace CadKernel
             b.MaterialPropertyValues2 = new double[] { c[0], c[1], c[2], 1.0, 1.0, 0.45, 0.35, 0.0, 0.0 };
         }
 
+        public static Feature PaintFeature(Feature f, double[] c)
+        {
+            if (f != null)
+                f.SetMaterialPropertyValues2(new double[] { c[0], c[1], c[2], 1, 1, 0.45, 0.35, 0, 0 },
+                    (int)swInConfigurationOpts_e.swThisConfiguration, null);
+            return f;
+        }
+
         public static void SetMaterial(ModelDoc2 m, string swMat)
         {
             ((PartDoc)m).SetMaterialPropertyName2("", MatDb, swMat);
@@ -912,6 +976,19 @@ namespace CadKernel
             var p = new double[12];
             for (int i = 0; i < 6; i++) { double a = Math.PI / 6 + i * Math.PI / 3; p[2 * i] = uc + r * Math.Cos(a); p[2 * i + 1] = vc + r * Math.Sin(a); }
             return Poly(p);
+        }
+
+        /// <summary>批量绘制 2D 封闭环 (供 Prism 与 SheetMetal 共用)</summary>
+        public Sk DrawLoops(IEnumerable<Loop2D> loops)
+        {
+            foreach (var l in loops)
+                foreach (var g in l.Segs)
+                {
+                    if (g.T == "L") Line(g.P[0], g.P[1], g.P[2], g.P[3]);
+                    else if (g.T == "A") ArcDir(g.C[0], g.C[1], g.P[0], g.P[1], g.P[2], g.P[3], g.Dir);
+                    else Circ(g.C[0], g.C[1], 2 * g.R);
+                }
+            return this;
         }
 
         void End()

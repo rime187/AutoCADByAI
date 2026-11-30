@@ -436,8 +436,8 @@ namespace CadKernel
             return r.Count > 0 ? r : FacePoints(f).ToList();
         }
 
-        static double Dot(double[] a, double[] b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
-        static double[] Sub(double[] a, double[] b) { return new[] { a[0] - b[0], a[1] - b[1], a[2] - b[2] }; }
+        static double Dot(double[] a, double[] b) { return Geom.Dot(a, b); }
+        static double[] Sub(double[] a, double[] b) { return Geom.Sub(a, b); }
 
         /// <summary>
         /// 端面上的一条边 → 截面段 (按共边走向)。直线、圆直接取; 其它曲线 (导入件常见: 直线与圆弧以样条存储) 取 9 个点判别:
@@ -498,10 +498,10 @@ namespace CadKernel
             return new[] { (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d, (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d };
         }
 
-        static double Dist(double[] a, double[] b) { return Math.Sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1])); }
+        static double Dist(double[] a, double[] b) { return Geom.Dist2(a, b); }
 
-        internal static double[] Mm(double[] m) { return new[] { m[0] / Sw.MM, m[1] / Sw.MM, m[2] / Sw.MM }; }
-        internal static double[] R6(params double[] v) { return v.Select(x => Math.Round(x, 6) + 0.0).ToArray(); }
+        internal static double[] Mm(double[] m) { return Geom.Mm(m); }
+        internal static double[] R6(params double[] v) { return Geom.R6(v); }
         static string Key(Seg2 g)
         {
             var a = string.Format("{0:F4},{1:F4}", g.P[0], g.P[1]); var b = string.Format("{0:F4},{1:F4}", g.P[2], g.P[3]);
@@ -515,39 +515,23 @@ namespace CadKernel
         /// </summary>
         public static void Build(ModelDoc2 m, PrismDef p)
         {
-            Sk s = Plane(m, p.Axis, p.From);
-            foreach (var l in p.Loops)
-                foreach (var g in l.Segs)
-                {
-                    if (g.T == "L") s.Line(g.P[0], g.P[1], g.P[2], g.P[3]);
-                    else if (g.T == "A") s.ArcDir(g.C[0], g.C[1], g.P[0], g.P[1], g.P[2], g.P[3], g.Dir);
-                    else s.Circ(g.C[0], g.C[1], 2 * g.R);
-                }
-            Body2 b = BodyOf(s.Ext(p.To - p.From, 1, false));
+            Sk s = Plane(m, p.Axis, p.From).DrawLoops(p.Loops);
+            Body2 b = Geom.BodyOf(s.Ext(p.To - p.From, 1, false));
             foreach (var c in p.Cuts ?? new List<PlaneCut>())
             {
                 int k;
                 var poly = CutRegion(c, p.Box, 5, out k);
                 if (poly.Count < 3) throw new Exception("斜口切除区为空");
-                b = BodyOf(Plane(m, "XYZ".Substring(k, 1), 0).Poly(poly.SelectMany(q => q).ToArray()).CutThru(0, b));
+                b = Geom.BodyOf(Plane(m, "XYZ".Substring(k, 1), 0).Poly(poly.SelectMany(q => q).ToArray()).CutThru(0, b));
             }
             foreach (var h in p.Holes ?? new List<HoleCut>())
-                b = BodyOf(Plane(m, h.Axis, h.From).Circ(h.C[0], h.C[1], h.D).Cut(h.To - h.From, 1, b));
+                b = Geom.BodyOf(Plane(m, h.Axis, h.From).Circ(h.C[0], h.C[1], h.D).Cut(h.To - h.From, 1, b));
         }
 
         /// <summary>垂直于坐标轴 axis、位于 at 处的草图</summary>
         static Sk Plane(ModelDoc2 m, string axis, double at)
         {
             return axis == "Z" ? Sk.XY(m, at) : axis == "Y" ? Sk.XZ(m, at) : Sk.YZ(m, at);
-        }
-
-        /// <summary>特征所在的实体 (特征后实体会改名、旧指针失效, 每次从新特征的面取)</summary>
-        static Body2 BodyOf(Feature f)
-        {
-            var faces = f.GetFaces() as object[];
-            var b = faces == null || faces.Length == 0 ? null : ((Face2)faces[0]).GetBody() as Body2;
-            if (b == null) throw new Exception("找不到特征 " + f.Name + " 所在的实体");
-            return b;
         }
 
         /// <summary>
@@ -692,13 +676,9 @@ namespace CadKernel
             return res;
         }
 
-        internal static List<Body2> Solids(ModelDoc2 m)
-        {
-            return ((object[])((PartDoc)m).GetBodies2((int)SolidWorks.Interop.swconst.swBodyType_e.swSolidBody, true) ?? new object[0]).Cast<Body2>().ToList();
-        }
-
-        internal static double Vol(Body2 b) { return ((double[])b.GetMassProperties(1.0))[3] / (Sw.MM * Sw.MM * Sw.MM); }
-        internal static double[] Box(Body2 b) { return ((double[])b.GetBodyBox()).Select(v => v / Sw.MM).ToArray(); }
+        internal static List<Body2> Solids(ModelDoc2 m) { return Geom.Solids(m); }
+        internal static double Vol(Body2 b) { return Geom.BodyVolumeMm3(b); }
+        internal static double[] Box(Body2 b) { return Geom.BodyBoxMm(b); }
 
         /// <summary>对称差体积 (a−b)+(b−a) (mm³); 布尔运算失败时 err 非空</summary>
         public static double Xor(Body2 a, Body2 b, out string err)

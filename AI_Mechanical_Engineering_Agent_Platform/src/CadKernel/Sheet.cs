@@ -279,7 +279,7 @@ namespace CadKernel
             folded("基体法兰");
             foreach (var grp in d.Flanges.GroupBy(x => Tuple.Create(x.Dir, x.Length)))
             {
-                Body2 b = BodyOf(f);
+                Body2 b = Geom.BodyOf(f);
                 double level = grp.Key.Item1 < 0 ? d.Top - d.T : d.Top;
                 var onFace = LinearEdgesOn(b, a, level);
                 var edges = new List<double[][]>();
@@ -301,7 +301,7 @@ namespace CadKernel
             int ku = a == 0 ? 2 : 0, kv = a == 1 ? 2 : 1;
             foreach (var grp in d.Flanges.Where(x => x.Return != null).GroupBy(x => x.Return.Value))
             {
-                Body2 b = BodyOf(f);
+                Body2 b = Geom.BodyOf(f);
                 var edges = new List<double[][]>();
                 foreach (var fl in grp)
                 {
@@ -325,8 +325,7 @@ namespace CadKernel
                 var sketch = baseFlange.GetFirstSubFeature() as Feature;
                 if (sketch == null || sketch.GetTypeName2() != "ProfileFeature") throw new Exception("钣金: 取不到基体法兰的草图");
                 double v0 = Sw.Volume(m);
-                var s = Sk.Edit(m, sketch, a == 2 ? 0 : a == 1 ? 1 : 2);
-                DrawLoops(s, inner);
+                var s = Sk.Edit(m, sketch, a == 2 ? 0 : a == 1 ? 1 : 2).DrawLoops(inner);
                 s.Close();
                 m.ForceRebuild3(false);
                 double v1 = Sw.Volume(m);
@@ -336,37 +335,16 @@ namespace CadKernel
                 folded("补画基板孔");
             }
             // 法兰上的孔与缺口: 同一法兰 (同轴、同一板厚范围) 的画在一张草图里, 一次切出, 只切本实体
-            Body2 body = BodyOf(f);
+            Body2 body = Geom.BodyOf(f);
             foreach (var grp in (d.Cutouts ?? new List<ProfileCut>()).GroupBy(c => Tuple.Create(c.Axis, c.From, c.To)))
-                body = BodyOf(Draw(m, "XYZ".IndexOf(grp.Key.Item1), grp.Key.Item2, grp.Select(c => c.Loop)).Cut(grp.Key.Item3 - grp.Key.Item2, 1, body));
+                body = Geom.BodyOf(Draw(m, "XYZ".IndexOf(grp.Key.Item1), grp.Key.Item2, grp.Select(c => c.Loop)).Cut(grp.Key.Item3 - grp.Key.Item2, 1, body));
             folded("法兰上的孔与缺口");
         }
 
         /// <summary>在垂直于轴 a、位于 at 处的草图上画出这些环</summary>
         static Sk Draw(ModelDoc2 m, int a, double at, IEnumerable<Loop2D> loops)
         {
-            Sk s = a == 2 ? Sk.XY(m, at) : a == 1 ? Sk.XZ(m, at) : Sk.YZ(m, at);
-            DrawLoops(s, loops);
-            return s;
-        }
-
-        static void DrawLoops(Sk s, IEnumerable<Loop2D> loops)
-        {
-            foreach (var l in loops)
-                foreach (var g in l.Segs)
-                {
-                    if (g.T == "L") s.Line(g.P[0], g.P[1], g.P[2], g.P[3]);
-                    else if (g.T == "A") s.ArcDir(g.C[0], g.C[1], g.P[0], g.P[1], g.P[2], g.P[3], g.Dir);
-                    else s.Circ(g.C[0], g.C[1], 2 * g.R);
-                }
-        }
-
-        static Body2 BodyOf(Feature f)
-        {
-            var faces = f.GetFaces() as object[];
-            var b = faces == null || faces.Length == 0 ? null : ((Face2)faces[0]).GetBody() as Body2;
-            if (b == null) throw new Exception("找不到特征 " + f.Name + " 所在的实体");
-            return b;
+            return (a == 2 ? Sk.XY(m, at) : a == 1 ? Sk.XZ(m, at) : Sk.YZ(m, at)).DrawLoops(loops);
         }
 
         /// <summary>直线边的两端点 (mm)</summary>
@@ -408,7 +386,7 @@ namespace CadKernel
             // → 法兰边只记两端点, 每次用时从实体上按坐标重新找
             Func<double[][], Edge> find = s =>
             {
-                foreach (Edge e in (object[])BodyOf(after).GetEdges() ?? new object[0])
+                foreach (Edge e in (object[])Geom.BodyOf(after).GetEdges() ?? new object[0])
                 {
                     if (!((Curve)e.GetCurve()).IsLine()) continue;
                     var cp = e.GetCurveParams3();
@@ -506,6 +484,6 @@ namespace CadKernel
             return r;
         }
 
-        static double[] Mm(double[] m) { return new[] { m[0] / Sw.MM, m[1] / Sw.MM, m[2] / Sw.MM }; }
+        static double[] Mm(double[] m) { return Geom.Mm(m); }
     }
 }
