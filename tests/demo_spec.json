@@ -1,0 +1,204 @@
+{
+  "meta": {
+    "task_id": "bracket_shaft_demo",
+    "name": "Holed L-Bracket & Stepped Shaft Assembly",
+    "units": "mm",
+    "description": "Demonstrates a holed L-bracket, a 3-step turned shaft, and a zero-interference two-part assembly.",
+    "schema_version": "1.0"
+  },
+  "parameters": {
+    "base_w": {
+      "value": 100.0,
+      "unit": "mm",
+      "purpose": "Bracket base plate width along X [-50, 50]"
+    },
+    "base_d": {
+      "value": 80.0,
+      "unit": "mm",
+      "purpose": "Bracket base plate depth along Y [-40, 40]"
+    },
+    "base_t": {
+      "value": 12.0,
+      "unit": "mm",
+      "purpose": "Bracket base plate thickness along Z [0, 12]"
+    },
+    "wall_t": {
+      "value": 12.0,
+      "unit": "mm",
+      "purpose": "Bracket vertical wall thickness along Y [28, 40]"
+    },
+    "wall_h": {
+      "value": 60.0,
+      "unit": "mm",
+      "purpose": "Bracket vertical wall height above base top Z=12 to Z=72"
+    },
+    "mount_hole_d": {
+      "value": 8.0,
+      "unit": "mm",
+      "purpose": "Diameter of 4 Z-axis mounting through-holes in base plate"
+    },
+    "mount_hole_x": {
+      "value": 35.0,
+      "unit": "mm",
+      "purpose": "Symmetric X offset of mounting holes (+/-35 mm)"
+    },
+    "mount_hole_y_front": {
+      "value": -15.0,
+      "unit": "mm",
+      "purpose": "Y coordinate of front pair of mounting holes"
+    },
+    "mount_hole_y_back": {
+      "value": 10.0,
+      "unit": "mm",
+      "purpose": "Y coordinate of back pair of mounting holes"
+    },
+    "bore_d": {
+      "value": 20.0,
+      "unit": "mm",
+      "purpose": "Y-axis shaft bore diameter through vertical wall"
+    },
+    "bore_z": {
+      "value": 42.0,
+      "unit": "mm",
+      "purpose": "Z centerline height of shaft bore (base_t + wall_h / 2)",
+      "formula": "base_t + wall_h / 2"
+    },
+    "shaft_d1": {
+      "value": 20.0,
+      "unit": "mm",
+      "purpose": "Stepped shaft fitting journal diameter (Z in [0, 24])"
+    },
+    "shaft_l1": {
+      "value": 24.0,
+      "unit": "mm",
+      "purpose": "Stepped shaft fitting journal length"
+    },
+    "shaft_d2": {
+      "value": 30.0,
+      "unit": "mm",
+      "purpose": "Stepped shaft shoulder diameter (Z in [24, 40])"
+    },
+    "shaft_l2": {
+      "value": 16.0,
+      "unit": "mm",
+      "purpose": "Stepped shaft shoulder length"
+    },
+    "shaft_d3": {
+      "value": 16.0,
+      "unit": "mm",
+      "purpose": "Stepped shaft outer journal diameter (Z in [40, 70])"
+    },
+    "shaft_l3": {
+      "value": 30.0,
+      "unit": "mm",
+      "purpose": "Stepped shaft outer journal length"
+    }
+  },
+  "parts": [
+    {
+      "id": "bracket",
+      "name": "Holed L-Bracket",
+      "material": "6061-T6",
+      "description": "L-bracket with 100x80x12 base plate, 100x12x60 vertical wall at Y in [28,40], 4x D8 Z-axis mounting holes, and 1x D20 Y-axis shaft bore.",
+      "expected": {
+        "body_count": 1,
+        "volume_mm3": {
+          "target": 161817.345658,
+          "tol_pct": 0.1
+        },
+        "bbox_mm": {
+          "x": 100.0,
+          "y": 80.0,
+          "z": 72.0,
+          "tol_mm": 0.05
+        },
+        "holes": [
+          {
+            "center_mm": [-35.0, -15.0, 6.0],
+            "axis": "Z",
+            "diameter_mm": 8.0,
+            "tol_mm": 0.05,
+            "through": true
+          },
+          {
+            "center_mm": [35.0, -15.0, 6.0],
+            "axis": "Z",
+            "diameter_mm": 8.0,
+            "tol_mm": 0.05,
+            "through": true
+          },
+          {
+            "center_mm": [-35.0, 10.0, 6.0],
+            "axis": "Z",
+            "diameter_mm": 8.0,
+            "tol_mm": 0.05,
+            "through": true
+          },
+          {
+            "center_mm": [35.0, 10.0, 6.0],
+            "axis": "Z",
+            "diameter_mm": 8.0,
+            "tol_mm": 0.05,
+            "through": true
+          },
+          {
+            "center_mm": [0.0, 34.0, 42.0],
+            "axis": "Y",
+            "diameter_mm": 20.0,
+            "tol_mm": 0.05,
+            "through": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "stepped_shaft",
+      "name": "3-Step Turned Shaft",
+      "material": "45 Steel",
+      "description": "Stepped shaft revolved around local +Z from Z=0 to Z=70: D20x24, D30x16 shoulder, D16x30 outer journal.",
+      "expected": {
+        "body_count": 1,
+        "volume_mm3": {
+          "target": 24881.413816,
+          "tol_pct": 0.1
+        },
+        "bbox_mm": {
+          "x": 30.0,
+          "y": 30.0,
+          "z": 70.0,
+          "tol_mm": 0.05
+        },
+        "holes": []
+      }
+    }
+  ],
+  "assemblies": [
+    {
+      "id": "bracket_shaft_asm",
+      "name": "Holed L-Bracket & Stepped Shaft Assembly",
+      "components": [
+        {
+          "part_id": "bracket",
+          "instance": "bracket-1",
+          "positioning": "Identity at origin [0, 0, 0] mm, fixed."
+        },
+        {
+          "part_id": "stepped_shaft",
+          "instance": "stepped_shaft-1",
+          "positioning": "Xf.dir('-Y', 0, 52, 42): local +Z aligned with -Y, D20 journal in Y=[28,52] concentric with D20 bore, D30 shoulder flush against wall face Y=28."
+        }
+      ],
+      "mates_summary": "Fixed rigid placement via AddComponents3 with D20 journal concentric to D20 bore and D30 shoulder flush at Y=28.",
+      "expected": {
+        "component_count": 2,
+        "max_interferences": 0,
+        "bbox_mm": {
+          "x": 100.0,
+          "y": 92.0,
+          "z": 72.0,
+          "tol_mm": 0.05
+        }
+      }
+    }
+  ]
+}

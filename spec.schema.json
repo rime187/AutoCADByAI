@@ -1,0 +1,248 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sworks-mcp.local/spec.schema.json",
+  "title": "SolidWorks CAD Specification",
+  "description": "Strong-contract parameter, part, and assembly verification specification for sworks-mcp (SolidWorks 2021-2026).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["meta", "parameters", "parts"],
+  "properties": {
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "name", "units", "description"],
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+          "description": "Safe directory name and MAX_PATH-friendly task identifier."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "units": {
+          "type": "string",
+          "const": "mm"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "schema_version": {
+          "type": "string",
+          "default": "1.0",
+          "minLength": 1
+        }
+      }
+    },
+    "parameters": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["value", "unit", "purpose"],
+        "properties": {
+          "value": {
+            "type": "number"
+          },
+          "unit": {
+            "type": "string",
+            "enum": ["mm", "deg", "count", "ratio"]
+          },
+          "purpose": {
+            "type": "string",
+            "minLength": 1
+          },
+          "formula": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "parts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "material", "expected"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$",
+            "description": "File stem for <id>.SLDPRT."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "material": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": {
+            "type": "string"
+          },
+          "expected": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["body_count", "volume_mm3", "bbox_mm"],
+            "properties": {
+              "body_count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "volume_mm3": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["target", "tol_pct"],
+                "properties": {
+                  "target": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "tol_pct": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 10
+                  }
+                }
+              },
+              "bbox_mm": {
+                "$ref": "#/$defs/bboxSpec"
+              },
+              "holes": {
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["center_mm", "axis", "diameter_mm", "tol_mm"],
+                  "properties": {
+                    "center_mm": {
+                      "type": "array",
+                      "minItems": 3,
+                      "maxItems": 3,
+                      "items": {
+                        "type": "number"
+                      }
+                    },
+                    "axis": {
+                      "type": "string",
+                      "enum": ["X", "Y", "Z"]
+                    },
+                    "diameter_mm": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    "tol_mm": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    "through": {
+                      "type": "boolean",
+                      "default": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "assemblies": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "components", "expected"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$",
+            "description": "File stem for <id>.SLDASM."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "components": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["part_id", "instance", "positioning"],
+              "properties": {
+                "part_id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$"
+                },
+                "instance": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "positioning": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "mates_summary": {
+            "type": "string"
+          },
+          "expected": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["component_count", "max_interferences", "bbox_mm"],
+            "properties": {
+              "component_count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "max_interferences": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0
+              },
+              "bbox_mm": {
+                "$ref": "#/$defs/bboxSpec"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "bboxSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "z", "tol_mm"],
+      "properties": {
+        "x": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "y": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "z": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "tol_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    }
+  }
+}

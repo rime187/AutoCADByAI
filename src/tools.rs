@@ -1,0 +1,457 @@
+use crate::config::{
+    check_baseline_doctor_path, check_spec_model_paths, config_file_path, resolve_model_file,
+    validate_path_no_traversal, AppConfig, PathLengthStatus,
+};
+use crate::runner::{runner_args, RunnerEnvelope, RunnerError, RunnerPool, ScratchScriptGuard};
+use crate::session::{fast_offline_session_response, SwSessionLock};
+use crate::spec::{atomic_write_string, SpecDoc, SpecGateError, SpecManager};
+use crate::verify;
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub repo_root: PathBuf,
+    pub config: AppConfig,
+    pub spec_manager: Arc<SpecManager>,
+    pub sw_lock: SwSessionLock,
+    pub runner: Arc<RunnerPool>,
+}
+
+impl AppState {
+    pub fn new(repo_root: PathBuf, config: AppConfig, use_worker: bool) -> Self {
+        let spec_manager = Arc::new(SpecManager::new(repo_root.clone(), config.clone()));
+        let sw_lock = SwSessionLock::new(&repo_root);
+        Self { repo_root, config, spec_manager, sw_lock, runner: Arc::new(RunnerPool::new(use_worker)) }
+    }
+
+    #[cfg(test)]
+    pub fn with_spec_manager(repo_root: PathBuf, config: AppConfig, spec_manager: SpecManager) -> Self {
+        let sw_lock = SwSessionLock::new(&repo_root);
+        Self { repo_root, config, spec_manager: Arc::new(spec_manager), sw_lock, runner: Arc::new(RunnerPool::new(false)) }
+    }
+
+    async fn run_py(&self, args: &[String], extra_env: &[(&str, String)], timeout: u64) -> anyhow::Result<(RunnerEnvelope, String)> {
+        self.runner.run(&self.config, &self.repo_root, args, extra_env, timeout).await
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolOutcome { pub is_error: bool, pub payload: Value }
+
+impl ToolOutcome {
+    pub fn ok(payload: Value) -> Self { Self { is_error: false, payload } }
+    pub fn err(payload: Value) -> Self { Self { is_error: true, payload } }
+    pub fn code_err(code: &str, msg: impl Into<String>) -> Self {
+        Self::err(json!({ "ok": false, "code": code, "message": msg.into() }))
+    }
+    pub fn from_gate_error(e: SpecGateError) -> Self {
+        Self::err(json!({
+            "ok": false, "code": e.error_code, "error_code": e.error_code,
+            "message": e.message, "remediation": e.remediation, "details": e.details,
+        }))
+    }
+}
+
+#[derive(Debug, Deserialize)] pub struct DoctorParams { pub task_id: Option<String> }
+#[derive(Debug, Deserialize)] pub struct SessionParams { pub action: String }
+#[derive(Debug, Deserialize)] pub struct SpecInitParams { pub spec: Value }
+#[derive(Debug, Deserialize)] pub struct RunScriptParams { pub kind: String, pub script: String, pub task_id: Option<String>, pub timeout_secs: Option<u64> }
+#[derive(Debug, Deserialize)] pub struct InspectParams { pub file: String, #[serde(default)] pub include_interferences: bool, pub task_id: Option<String> }
+#[derive(Debug, Deserialize)] pub struct VerifyParams { pub task_id: Option<String> }
+#[derive(Debug, Deserialize)] pub struct RenderParams { pub file: String, pub views: Option<Vec<String>>, pub task_id: Option<String> }
+#[derive(Debug, Deserialize)] pub struct ExportParams { pub file: String, pub formats: Option<Vec<String>>, pub verify_step: Option<bool>, pub task_id: Option<String> }
+#[derive(Debug, Deserialize)] pub struct FinalizeParams { pub task_id: Option<String>, #[serde(default)] pub shutdown: bool }
+
+async fn with_gated<F, Fut>(state: &AppState, task_id: Option<&str>, f: F) -> ToolOutcome
+where
+    F: FnOnce(String, PathBuf, PathBuf, SpecDoc) -> Fut,
+    Fut: Future<Output = ToolOutcome>,
+{
+    if let Err(e) = state.spec_manager.enforce_gate(task_id) { return ToolOutcome::from_gate_error(e); }
+    let lock = match state.sw_lock.acquire().await {
+        Ok(l) => l,
+        Err(e) => return ToolOutcome::code_err("LOCK_ERROR", e.to_string()),
+    };
+    let out = match state.spec_manager.enforce_gate(task_id) {
+        Ok((tid, tdir, spath, sdoc)) => f(tid, tdir, spath, sdoc).await,
+        Err(e) => ToolOutcome::from_gate_error(e),
+    };
+    lock.release().await;
+    out
+}
+
+fn resolve_existing_file(state: &AppState, task_id: Option<&str>, file: &str) -> Result<PathBuf, ToolOutcome> {
+    let p = resolve_model_file(&state.repo_root, &state.config, task_id, file)
+        .map_err(|e| ToolOutcome::code_err("INVALID_PATH", e.to_string()))?;
+    if !p.is_file() { return Err(ToolOutcome::code_err("FILE_NOT_FOUND", format!("Model file not found: {}", p.display()))); }
+    Ok(p)
+}
+
+fn merge(mut base: Value, extra: Value) -> Value {
+    if let (Some(dst), Some(src)) = (base.as_object_mut(), extra.as_object()) {
+        for (k, v) in src { dst.insert(k.clone(), v.clone()); }
+    }
+    base
+}
+
+fn runner_to_outcome(res: anyhow::Result<(RunnerEnvelope, String)>, extra: Value) -> ToolOutcome {
+    match res {
+        Ok((env, _)) if env.ok => ToolOutcome::ok(merge(json!({ "ok": true, "data": env.data, "warnings": env.warnings }), extra)),
+        Ok((env, stderr)) => ToolOutcome::err(merge(json!({ "ok": false, "error": env.error, "warnings": env.warnings, "stderr": non_empty(&stderr) }), extra)),
+        Err(e) => ToolOutcome::err(merge(json!({ "ok": false, "code": "RUNNER_ERROR", "message": e.to_string() }), extra)),
+    }
+}
+
+pub async fn cad_doctor(state: &AppState, params: DoctorParams) -> ToolOutcome {
+    let resolved_task = state.spec_manager.resolve_task_id(params.task_id.as_deref()).ok();
+    let task_dir = resolved_task.as_deref().map(|tid| state.spec_manager.task_dir(tid));
+    let sw_resolved = state.config.resolve_solidworks().ok();
+    let sw_exe = sw_resolved.as_ref().map(|i| i.exe.clone()).unwrap_or_else(|| state.config.resolved_sw_exe());
+    let python_resolved = state.config.resolved_python();
+    let python_exe = Path::new(&python_resolved);
+    let schema_ok = state.spec_manager.schema_loaded();
+
+    let path_check = match (&resolved_task, task_dir.as_ref()) {
+        (Some(tid), Some(tdir)) if tdir.join("spec.json").is_file() => state.spec_manager.enforce_gate(Some(tid))
+            .map(|(_, _, _, d)| (d.parts.into_iter().map(|p| p.id).collect::<Vec<_>>(), d.assemblies.into_iter().map(|a| a.id).collect::<Vec<_>>()))
+            .map_or_else(|_| check_baseline_doctor_path(&state.repo_root, &state.config), |(ps, asms)| check_spec_model_paths(&state.repo_root, &state.config, tid, &ps, &asms)),
+        _ => check_baseline_doctor_path(&state.repo_root, &state.config),
+    };
+    let (path_val, path_ok) = match path_check {
+        Ok(pc) => (serde_json::to_value(&pc).unwrap_or(Value::Null), pc.status != PathLengthStatus::Fail),
+        Err(e) => (json!({ "error": e.to_string() }), false),
+    };
+
+    let (py_ok, sw_ok) = (python_exe.is_file(), sw_exe.is_file());
+    let (runner_ok, runner_data, runner_err) = if py_ok {
+        let pairs: Vec<_> = task_dir.iter().map(|d| ("--task-dir", d.display().to_string())).collect();
+        let args = runner_args(&state.repo_root, "doctor", &pairs, &[]);
+        match state.run_py(&args, &[], state.config.python_timeout_secs.min(60)).await {
+            Ok((env, _)) => (env.ok, env.data, env.error),
+            Err(e) => (false, None, Some(RunnerError { code: "RUNNER_ERROR".into(), message: e.to_string(), traceback: None })),
+        }
+    } else {
+        (false, None, Some(RunnerError { code: "PYTHON_MISSING".into(), message: format!("Python executable not found at {}", python_exe.display()), traceback: None }))
+    };
+
+    let ok = py_ok && sw_ok && schema_ok && path_ok && runner_ok;
+    let payload = json!({
+        "ok": ok, "repo_root": state.repo_root.display().to_string(),
+        "config_path": config_file_path(&state.repo_root).display().to_string(), "active_task": resolved_task,
+        "rust_checks": {
+            "python_exists": py_ok, "python_config": state.config.python, "python_path": python_resolved,
+            "solidworks_version_config": state.config.solidworks_version,
+            "solidworks_year": sw_resolved.as_ref().and_then(|i| i.year),
+            "solidworks_prog_id": sw_resolved.as_ref().map(|i| i.prog_id.as_str()),
+            "supported_solidworks_versions": "2021-2026",
+            "solidworks_exe_exists": sw_ok, "solidworks_exe": sw_exe.display().to_string(), "schema_loaded": schema_ok,
+        },
+        "path_check": path_val, "python_doctor": runner_data, "error": runner_err,
+    });
+    if ok { ToolOutcome::ok(payload) } else { ToolOutcome::err(payload) }
+}
+
+pub async fn cad_session(state: &AppState, params: SessionParams) -> ToolOutcome {
+    let action = params.action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "start" | "status" | "recycle" | "shutdown") {
+        return ToolOutcome::code_err("INVALID_PARAMS", format!("Invalid session action '{}'; expected start|status|recycle|shutdown", params.action));
+    }
+    let sw_exe = state.config.resolved_sw_exe();
+    if action == "status" {
+        if let Some(data) = fast_offline_session_response(&state.repo_root, &sw_exe, "status") {
+            return ToolOutcome::ok(json!({ "ok": true, "action": "status", "data": data, "warnings": [] }));
+        }
+    }
+    let lock = if action != "status" {
+        match state.sw_lock.acquire().await { Ok(g) => Some(g), Err(e) => return ToolOutcome::code_err("LOCK_ERROR", e.to_string()) }
+    } else { None };
+    let out = if let Some(data) = fast_offline_session_response(&state.repo_root, &sw_exe, &action) {
+        ToolOutcome::ok(json!({ "ok": true, "action": action, "data": data, "warnings": [] }))
+    } else {
+        let args = runner_args(&state.repo_root, "session", &[("--action", action.clone())], &[]);
+        let timeout = state.config.sw_connect_timeout_secs.max(state.config.python_timeout_secs);
+        runner_to_outcome(state.run_py(&args, &[], timeout).await, json!({ "action": action }))
+    };
+    if let Some(g) = lock { g.release().await; }
+    out
+}
+
+pub async fn cad_spec_init(state: &AppState, params: SpecInitParams) -> ToolOutcome {
+    let input = match state.spec_manager.parse_spec_input(&params.spec) {
+        Ok(i) => i,
+        Err(e) => return ToolOutcome::code_err("INVALID_PARAMS", e.to_string()),
+    };
+    match state.spec_manager.init_spec(input) {
+        Ok(r) => ToolOutcome::ok(json!({
+            "ok": true, "task_id": r.task_id, "task_dir": r.task_dir, "spec_path": r.spec_path,
+            "part_ids": r.part_ids, "assembly_ids": r.assembly_ids, "path_check": r.path_check,
+        })),
+        Err(e) => ToolOutcome::from_gate_error(e),
+    }
+}
+
+pub async fn cad_run_script(state: &AppState, params: RunScriptParams) -> ToolOutcome {
+    let kind = params.kind.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "part" | "assembly") {
+        return ToolOutcome::code_err("INVALID_PARAMS", format!("Invalid kind '{}'; expected 'part' or 'assembly'", params.kind));
+    }
+    if params.script.trim().is_empty() { return ToolOutcome::code_err("INVALID_PARAMS", "script cannot be empty"); }
+
+    with_gated(state, params.task_id.as_deref(), |task_id, task_dir, spec_path, _| async move {
+        let guard = match ScratchScriptGuard::create(&task_dir, &params.script) {
+            Ok(g) => g,
+            Err(e) => return ToolOutcome::code_err("SCRATCH_ERROR", e.to_string()),
+        };
+        let extra_env = [
+            ("SWORKS_RUN_DIR", task_dir.display().to_string()),
+            ("SWORKS_MODELS_DIR", task_dir.join("models").display().to_string()),
+            ("SWORKS_SPEC_PATH", spec_path.display().to_string()),
+            ("SWORKS_KIND", kind.clone()),
+            ("SWORKS_TASK_ID", task_id.clone()),
+            ("SW_CAD_RUN_DIR", task_dir.display().to_string()),
+            ("SW_CAD_MODELS_DIR", task_dir.join("models").display().to_string()),
+            ("SW_CAD_SPEC_PATH", spec_path.display().to_string()),
+            ("SW_CAD_KIND", kind.clone()),
+            ("SW_CAD_TASK_ID", task_id.clone()),
+        ];
+        let args = runner_args(&state.repo_root, "run-script", &[
+            ("--kind", kind.clone()), ("--script", guard.script_path().display().to_string()),
+            ("--task-dir", task_dir.display().to_string()), ("--spec", spec_path.display().to_string()),
+        ], &[]);
+        let timeout = params.timeout_secs.unwrap_or(state.config.python_timeout_secs);
+        match state.run_py(&args, &extra_env, timeout).await {
+            Ok((env, _)) if env.ok => match guard.mark_success() {
+                Ok(()) => ToolOutcome::ok(json!({ "ok": true, "task_id": task_id, "kind": kind, "data": env.data, "warnings": env.warnings })),
+                Err(e) => ToolOutcome::code_err("SCRATCH_CLEANUP_ERROR", e.to_string()),
+            },
+            Ok((env, stderr)) => ToolOutcome::err(json!({
+                "ok": false, "task_id": task_id, "kind": kind, "error": env.error, "warnings": env.warnings,
+                "stderr": non_empty(&stderr), "last_failed_script": guard.mark_failure().ok().map(|p| p.display().to_string()),
+            })),
+            Err(e) => ToolOutcome::err(json!({
+                "ok": false, "code": "RUNNER_ERROR", "task_id": task_id, "kind": kind, "message": e.to_string(),
+                "last_failed_script": guard.mark_failure().ok().map(|p| p.display().to_string()),
+            })),
+        }
+    }).await
+}
+
+pub async fn cad_inspect(state: &AppState, params: InspectParams) -> ToolOutcome {
+    let tid = state.spec_manager.resolve_task_id(params.task_id.as_deref()).ok();
+    let file = match resolve_existing_file(state, tid.as_deref(), &params.file) { Ok(p) => p, Err(o) => return o };
+    let lock = match state.sw_lock.acquire().await { Ok(l) => l, Err(e) => return ToolOutcome::code_err("LOCK_ERROR", e.to_string()) };
+    let args = runner_args(&state.repo_root, "inspect", &[("--file", file.display().to_string())], &[("--include-interferences", params.include_interferences)]);
+    let out = runner_to_outcome(state.run_py(&args, &[], state.config.python_timeout_secs).await, json!({ "file": file.display().to_string() }));
+    lock.release().await;
+    out
+}
+
+pub async fn cad_verify(state: &AppState, params: VerifyParams) -> ToolOutcome {
+    with_gated(state, params.task_id.as_deref(), |task_id, task_dir, spec_path, spec_doc| async move {
+        let args = runner_args(&state.repo_root, "verify-readback", &[
+            ("--task-dir", task_dir.display().to_string()), ("--spec", spec_path.display().to_string()),
+        ], &[]);
+        match state.run_py(&args, &[], state.config.python_timeout_secs).await {
+            Ok((env, stderr)) if !env.ok => {
+                let msg = env.error.as_ref().map(|e| format!("[{}] {}", e.code, e.message)).unwrap_or_else(|| "verify-readback failed".into());
+                ToolOutcome::err(json!({ "ok": false, "task_id": task_id, "error": env.error, "message": msg, "warnings": env.warnings, "stderr": non_empty(&stderr) }))
+            }
+            Ok((env, _)) => match verify::evaluate_and_write_report(&spec_doc, &env.data.unwrap_or_else(|| json!({})), &task_dir) {
+                Ok(report) => ToolOutcome::ok(json!({
+                    "ok": report.passed, "passed": report.passed, "task_id": task_id,
+                    "interference_images": report.interference_images, "report": report, "warnings": env.warnings,
+                })),
+                Err(e) => ToolOutcome::err(json!({ "ok": false, "code": "VERIFY_REPORT_ERROR", "task_id": task_id, "message": e.to_string() })),
+            },
+            Err(e) => ToolOutcome::err(json!({ "ok": false, "code": "RUNNER_ERROR", "task_id": task_id, "message": e.to_string() })),
+        }
+    }).await
+}
+
+pub async fn cad_render(state: &AppState, params: RenderParams) -> ToolOutcome {
+    let views = params.views.filter(|v| !v.is_empty()).unwrap_or_else(|| ["iso", "front", "top", "right"].map(String::from).into());
+    if let Some(bad) = views.iter().find(|v| !matches!(v.to_ascii_lowercase().as_str(), "iso" | "front" | "back" | "left" | "right" | "top" | "bottom")) {
+        return ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported view '{bad}'; expected iso|front|back|left|right|top|bottom"));
+    }
+    if let Err(e) = validate_path_no_traversal(&params.file) { return ToolOutcome::code_err("INVALID_PATH", e.to_string()); }
+
+    with_gated(state, params.task_id.as_deref(), |task_id, task_dir, _, _| async move {
+        let file = match resolve_existing_file(state, Some(&task_id), &params.file) { Ok(p) => p, Err(o) => return o };
+        let out_dir = task_dir.join("images");
+        if let Err(e) = std::fs::create_dir_all(&out_dir) { return ToolOutcome::code_err("IO_ERROR", e.to_string()); }
+        let mut args = runner_args(&state.repo_root, "render", &[("--file", file.display().to_string()), ("--out-dir", out_dir.display().to_string())], &[]);
+        args.push("--views".into());
+        args.extend(views);
+        runner_to_outcome(state.run_py(&args, &[], state.config.python_timeout_secs).await, json!({ "task_id": task_id, "file": file.display().to_string() }))
+    }).await
+}
+
+pub async fn cad_export(state: &AppState, params: ExportParams) -> ToolOutcome {
+    let formats: Vec<String> = params.formats.filter(|f| !f.is_empty())
+        .map(|v| v.into_iter().map(|s| s.to_ascii_lowercase()).collect()).unwrap_or_else(|| vec!["step".into()]);
+    if let Some(bad) = formats.iter().find(|f| !matches!(f.as_str(), "step" | "stl")) {
+        return ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported export format '{bad}'; v1 supports step, stl"));
+    }
+    if let Err(e) = validate_path_no_traversal(&params.file) { return ToolOutcome::code_err("INVALID_PATH", e.to_string()); }
+
+    with_gated(state, params.task_id.as_deref(), |task_id, task_dir, _, _| async move {
+        let file = match resolve_existing_file(state, Some(&task_id), &params.file) { Ok(p) => p, Err(o) => return o };
+        let verify_step = params.verify_step.unwrap_or(true);
+        let out_dir = task_dir.join("exports");
+        if let Err(e) = std::fs::create_dir_all(&out_dir) { return ToolOutcome::code_err("IO_ERROR", e.to_string()); }
+        let mut args = runner_args(&state.repo_root, "export", &[("--file", file.display().to_string()), ("--out-dir", out_dir.display().to_string())], &[]);
+        args.push("--formats".into());
+        args.extend(formats);
+        args.extend(["--verify-step".into(), if verify_step { "true" } else { "false" }.into()]);
+        let extra = json!({ "task_id": task_id, "file": file.display().to_string() });
+        match state.run_py(&args, &[], state.config.python_timeout_secs).await {
+            Ok((env, _)) if env.ok && has_failed_step_check(verify_step, env.data.as_ref()) => {
+                ToolOutcome::err(merge(json!({ "ok": false, "code": "STEP_CHECK_FAILED", "data": env.data, "warnings": env.warnings }), extra))
+            }
+            other => runner_to_outcome(other, extra),
+        }
+    }).await
+}
+
+pub async fn cad_finalize(state: &AppState, params: FinalizeParams) -> ToolOutcome {
+    with_gated(state, params.task_id.as_deref(), |task_id, task_dir, spec_path, spec_doc| async move {
+        let sw_exe = state.config.resolved_sw_exe();
+        let act = if params.shutdown { "shutdown" } else { "status" };
+        if let Some(off) = fast_offline_session_response(&state.repo_root, &sw_exe, act) {
+            let rdata = Some(json!({
+                "closed_docs": 0, "prefs_restored": off["prefs_restored"], "cwd_released": false, "shutdown": params.shutdown,
+            }));
+            return match finalize_workspace(&state.spec_manager, &task_id, &task_dir, &spec_path, &spec_doc.meta.name, params.shutdown, rdata) {
+                Ok(p) => ToolOutcome::ok(merge(p, json!({ "warnings": [] }))),
+                Err((code, msg)) => ToolOutcome::err(json!({ "ok": false, "code": code, "task_id": task_id, "message": msg })),
+            };
+        }
+        let args = runner_args(&state.repo_root, "finalize", &[("--task-dir", task_dir.display().to_string())], &[("--shutdown", params.shutdown)]);
+        match state.run_py(&args, &[], state.config.python_timeout_secs).await {
+            Ok((env, stderr)) if !env.ok => ToolOutcome::err(json!({ "ok": false, "task_id": task_id, "error": env.error, "warnings": env.warnings, "stderr": non_empty(&stderr) })),
+            Ok((env, _)) => match finalize_workspace(&state.spec_manager, &task_id, &task_dir, &spec_path, &spec_doc.meta.name, params.shutdown, env.data) {
+                Ok(p) => ToolOutcome::ok(merge(p, json!({ "warnings": env.warnings }))),
+                Err((code, msg)) => ToolOutcome::err(json!({ "ok": false, "code": code, "task_id": task_id, "message": msg })),
+            },
+            Err(e) => ToolOutcome::err(json!({ "ok": false, "code": "RUNNER_ERROR", "task_id": task_id, "message": e.to_string() })),
+        }
+    }).await
+}
+
+pub(crate) fn finalize_workspace(
+    spec_manager: &SpecManager, task_id: &str, task_dir: &Path, spec_path: &Path,
+    spec_name: &str, shutdown: bool, runner_data: Option<Value>,
+) -> Result<Value, (&'static str, String)> {
+    let scratch_dir = task_dir.join(".scratch");
+    if scratch_dir.exists() {
+        std::fs::remove_dir_all(&scratch_dir).map_err(|e| ("SCRATCH_CLEANUP_ERROR", format!("Failed to remove {}: {e}", scratch_dir.display())))?;
+    }
+    let manifest_path = task_dir.join("manifest.json");
+    let manifest_val = json!({
+        "task_id": task_id, "name": spec_name, "finalized_at": Utc::now().to_rfc3339(),
+        "spec_path": spec_path.display().to_string(), "scratch_removed": !scratch_dir.exists(), "shutdown": shutdown,
+        "artifacts": { "models": list_files_rel(task_dir, "models"), "exports": list_files_rel(task_dir, "exports"), "checks": list_files_rel(task_dir, "checks"), "images": list_files_rel(task_dir, "images") },
+        "runner": runner_data,
+    });
+    atomic_write_string(&manifest_path, &serde_json::to_string_pretty(&manifest_val).unwrap_or_default())
+        .map_err(|e| ("MANIFEST_WRITE_ERROR", e.to_string()))?;
+    let cleared = spec_manager.clear_active_task_if_matches(task_id).unwrap_or(false);
+    Ok(json!({
+        "ok": true, "task_id": task_id, "manifest_path": manifest_path.display().to_string(),
+        "scratch_removed": !scratch_dir.exists(), "active_task_cleared": cleared, "shutdown": shutdown, "runner": manifest_val["runner"],
+    }))
+}
+
+fn list_files_rel(task_dir: &Path, sub: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let base = task_dir.join(sub);
+    if base.is_dir() { collect_files(&base, task_dir, &mut out); out.sort(); }
+    out
+}
+
+fn collect_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for p in entries.flatten().map(|e| e.path()) {
+            if p.is_dir() { collect_files(&p, root, out); }
+            else if let Ok(rel) = p.strip_prefix(root) { out.push(rel.display().to_string().replace('\\', "/")); }
+        }
+    }
+}
+
+fn has_failed_step_check(verify_step: bool, data: Option<&Value>) -> bool {
+    verify_step && data.and_then(|d| d.get("exports")).and_then(Value::as_array).is_some_and(|arr| {
+        arr.iter().any(|item| item.get("format").and_then(Value::as_str) == Some("step")
+            && item.get("step_check").and_then(|sc| sc.get("passed").or_else(|| sc.get("ok"))).and_then(Value::as_bool) == Some(false))
+    })
+}
+
+fn non_empty(s: &str) -> Option<&str> { let t = s.trim(); (!t.is_empty()).then_some(t) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::{test_fixtures, SpecInput};
+
+    #[test]
+    fn finalize_removes_scratch_writes_manifest_and_clears_active_task() {
+        let tmp = std::env::temp_dir().join(format!("sw_cad_fin_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mgr = SpecManager::with_schema_value(tmp.clone(), AppConfig::default(), &test_fixtures::embedded_schema()).unwrap();
+        let init = mgr.init_spec(SpecInput::Json(test_fixtures::valid_spec("fin_demo"))).unwrap();
+        let (task_dir, spec_path) = (PathBuf::from(&init.task_dir), PathBuf::from(&init.spec_path));
+
+        std::fs::write(task_dir.join(".scratch/last_failed.py"), "err").unwrap();
+        std::fs::write(task_dir.join("models/bracket.SLDPRT"), "part").unwrap();
+        let res = finalize_workspace(&mgr, "fin_demo", &task_dir, &spec_path, "Demo", false, Some(json!({"prefs_restored": true}))).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["scratch_removed"], true);
+        assert_eq!(res["active_task_cleared"], true);
+        assert!(!task_dir.join(".scratch").exists() && task_dir.join("manifest.json").is_file() && mgr.resolve_task_id(None).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn step_check_failure_detection_supports_passed_and_ok_fields() {
+        let f1 = json!({ "exports": [{ "format": "step", "path": "out.step", "step_check": { "passed": false, "solid_brep_count": 0 } }] });
+        assert!(has_failed_step_check(true, Some(&f1)) && !has_failed_step_check(false, Some(&f1)));
+        let f2 = json!({ "exports": [{ "format": "step", "path": "out.step", "step_check": { "ok": false } }] });
+        assert!(has_failed_step_check(true, Some(&f2)));
+        let ok = json!({ "exports": [{ "format": "step", "path": "out.step", "step_check": { "passed": true, "solid_brep_count": 1 } }] });
+        assert!(!has_failed_step_check(true, Some(&ok)));
+    }
+
+    #[tokio::test]
+    async fn concurrent_finalize_and_run_script_do_not_race_on_scratch_or_gate() {
+        let tmp = std::env::temp_dir().join(format!("sw_cad_race_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.python = "cmd.exe".into();
+        cfg.python_timeout_secs = 5;
+
+        let mgr = SpecManager::with_schema_value(tmp.clone(), cfg.clone(), &test_fixtures::embedded_schema()).unwrap();
+        let init = mgr.init_spec(SpecInput::Json(test_fixtures::valid_spec("race_demo"))).unwrap();
+        let (task_dir, spec_path) = (PathBuf::from(&init.task_dir), PathBuf::from(&init.spec_path));
+        let state = AppState::with_spec_manager(tmp.clone(), cfg, mgr);
+
+        let lock = state.sw_lock.acquire().await.unwrap();
+        let (s1, s2) = (state.clone(), state.clone());
+        let f1 = tokio::spawn(async move { cad_run_script(&s1, RunScriptParams { kind: "part".into(), script: "print('implicit')".into(), task_id: None, timeout_secs: Some(5) }).await });
+        let f2 = tokio::spawn(async move { cad_run_script(&s2, RunScriptParams { kind: "part".into(), script: "print('explicit')".into(), task_id: Some("race_demo".into()), timeout_secs: Some(5) }).await });
+
+        tokio::task::yield_now().await;
+        finalize_workspace(&state.spec_manager, "race_demo", &task_dir, &spec_path, "Race Demo", false, None).unwrap();
+        assert!(!task_dir.join(".scratch").exists());
+        lock.release().await;
+
+        let r1 = f1.await.unwrap();
+        assert!(r1.is_error && r1.payload["code"] == "SPEC_GATE_BLOCKED");
+        let r2 = f2.await.unwrap();
+        assert!(r2.is_error && r2.payload["code"] != "SCRATCH_ERROR" && task_dir.join(".scratch/last_failed.py").is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

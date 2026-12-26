@@ -1,0 +1,617 @@
+"""Live SolidWorks 2021-2026 End-to-End Acceptance Harness (Stdio MCP + HTTP /mcp).
+
+Run during live verification (not in fast non-SW unit test runs):
+  python tests/e2e_sw.py
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from sw_kit import session as sw_session  # noqa: E402
+
+EXE_PATH = REPO_ROOT / "target" / "release" / "sworks-mcp.exe"
+DEMO_SPEC_PATH = REPO_ROOT / "tests" / "demo_spec.json"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+STDIO_TASK_ID = "bracket_shaft_demo"
+HTTP_TASK_ID = "bracket_shaft_http_demo"
+
+BRACKET_SCRIPT = r"""import os
+
+p = {k: v["value"] for k, v in spec["parameters"].items()}
+part_spec = next(x for x in spec["parts"] if x["id"] == "bracket")
+
+pb = PartBuilder(sw_app)
+pb.new_part()
+
+# 1. Base plate: X in [-50, 50], Y in [-40, 40], Z in [0, 12]
+sk = pb.sketch(0)
+sk.rect_center(0.0, 0.0, p["base_w"], p["base_d"])
+sk.extrude(p["base_t"], dir=1, merge=True, name="BasePlate")
+
+# 2. Vertical wall: X in [-50, 50], Y in [28, 40], Z in [12, 72]
+y_max = p["base_d"] / 2.0
+y_min = y_max - p["wall_t"]
+sk = pb.sketch(0, offset_mm=p["base_t"])
+sk.rect(-p["base_w"] / 2.0, y_min, p["base_w"] / 2.0, y_max)
+sk.extrude(p["wall_h"], dir=1, merge=True, name="VerticalWall")
+
+# 3. 4x D8 Z-axis mounting holes through base plate
+sk = pb.sketch(0)
+for sx in (-1.0, 1.0):
+    for sy in (p["mount_hole_y_front"], p["mount_hole_y_back"]):
+        sk.circle(sx * p["mount_hole_x"], sy, p["mount_hole_d"])
+sk.cut_thru(dir=0, name="MountHoles")
+
+# 4. 1x D20 Y-axis shaft bore through vertical wall at (X=0, Z=42)
+sk = pb.sketch(1)
+sk.circle(0.0, p["bore_z"], p["bore_d"])
+sk.cut_thru(dir=0, name="ShaftBore")
+
+out_path = os.path.join(models_dir, f"{part_spec['id']}.SLDPRT")
+pb.save(out_path, expected_body_count=part_spec["expected"]["body_count"], props={"Part": part_spec["id"]})
+"""
+
+SHAFT_SCRIPT = r"""import os
+
+p = {k: v["value"] for k, v in spec["parameters"].items()}
+part_spec = next(x for x in spec["parts"] if x["id"] == "stepped_shaft")
+
+pb = PartBuilder(sw_app)
+pb.new_part()
+pb.turn_steps(
+    "Z",
+    0.0,
+    (p["shaft_l1"], p["shaft_d1"]),
+    (p["shaft_l2"], p["shaft_d2"]),
+    (p["shaft_l3"], p["shaft_d3"]),
+    name="SteppedShaft",
+)
+
+out_path = os.path.join(models_dir, f"{part_spec['id']}.SLDPRT")
+pb.save(out_path, expected_body_count=part_spec["expected"]["body_count"], props={"Part": part_spec["id"]})
+"""
+
+
+def make_assembly_script(shaft_y: float) -> str:
+    return f"""import os
+
+asm_spec = spec["assemblies"][0]
+out_path = os.path.join(models_dir, f"{{asm_spec['id']}}.SLDASM")
+
+ab = AssemblyBuilder(sw_app)
+ab.add(os.path.join(models_dir, "bracket.SLDPRT"), Xf.translate(0.0, 0.0, 0.0))
+ab.add(os.path.join(models_dir, "stepped_shaft.SLDPRT"), Xf.dir("-Y", 0.0, {shaft_y:.6f}, 42.0))
+ab.build_fixed(out_path, props={{"Assembly": asm_spec["id"]}})
+"""
+
+
+def log(msg: str) -> None:
+    print(f"[e2e_sw] {msg}", flush=True)
+
+
+def assert_valid_png(path: str | Path) -> None:
+    p = Path(path)
+    assert p.is_file(), f"PNG file does not exist: {p}"
+    data = p.read_bytes()
+    assert len(data) > 256, f"PNG file too small ({len(data)} bytes): {p}"
+    assert data.startswith(PNG_SIGNATURE), f"Invalid PNG signature in {p}"
+
+
+def parse_tool_result(rpc_resp: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    assert "result" in rpc_resp, f"Expected JSON-RPC result, got: {rpc_resp}"
+    res = rpc_resp["result"]
+    is_err = bool(res.get("isError", False))
+    content = res.get("content", [])
+    assert content and content[0].get("type") == "text", f"Unexpected content: {res}"
+    payload = json.loads(content[0]["text"])
+    return is_err, payload
+
+
+def _drain_stream(stream: Any, sink: list[str]) -> None:
+    try:
+        for line in stream:
+            sink.append(line)
+    except Exception:
+        pass
+
+
+class StdioMcpClient:
+    def __init__(self, exe: Path, cwd: Path) -> None:
+        self.proc = subprocess.Popen(
+            [str(exe), "serve", "--stdio"],
+            cwd=str(cwd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        self._next_id = 1
+        self.stderr_lines: list[str] = []
+        self._drain = threading.Thread(
+            target=_drain_stream, args=(self.proc.stderr, self.stderr_lines), daemon=True
+        )
+        self._drain.start()
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            stderr_tail = "".join(self.stderr_lines[-20:])
+            raise RuntimeError(f"Stdio MCP EOF on {method}; stderr:\n{stderr_tail}")
+        resp = json.loads(line)
+        assert resp.get("id") == req_id, f"ID mismatch: sent {req_id}, got {resp}"
+        return resp
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> tuple[bool, dict[str, Any]]:
+        resp = self.request("tools/call", {"name": name, "arguments": arguments or {}})
+        return parse_tool_result(resp)
+
+    def close(self) -> None:
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+
+
+class HttpMcpClient:
+    def __init__(self, exe: Path, cwd: Path) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.addr = f"127.0.0.1:{self.port}"
+        self.base_url = f"http://{self.addr}"
+        self.proc = subprocess.Popen(
+            [str(exe), "--http", self.addr],
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        self._next_id = 1
+        self.stdout_lines: list[str] = []
+        self.stderr_lines: list[str] = []
+        threading.Thread(
+            target=_drain_stream, args=(self.proc.stdout, self.stdout_lines), daemon=True
+        ).start()
+        threading.Thread(
+            target=_drain_stream, args=(self.proc.stderr, self.stderr_lines), daemon=True
+        ).start()
+        self._wait_ready()
+
+    def _wait_ready(self) -> None:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"HTTP MCP exited early ({self.proc.returncode}):\n{''.join(self.stderr_lines)}"
+                )
+            try:
+                with urllib.request.urlopen(f"{self.base_url}/health", timeout=2) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        assert data["status"] == "ok"
+                        assert data["service"] == "sworks-mcp"
+                        return
+            except Exception:
+                time.sleep(0.15)
+        raise TimeoutError(f"HTTP MCP server did not become ready on {self.base_url}")
+
+    def check_get_mcp_405(self) -> None:
+        req = urllib.request.Request(f"{self.base_url}/mcp", method="GET")
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            raise AssertionError("Expected HTTP 405 for GET /mcp")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 405, f"Expected 405 for GET /mcp, got {exc.code}"
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        data = json.dumps(msg).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/mcp",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            assert resp.status == 202, f"Expected 202 for notification, got {resp.status}"
+            body = resp.read()
+            assert body == b"", f"Expected empty body for 202 notification, got {body!r}"
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        data = json.dumps(msg).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/mcp",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=360) as resp:
+            assert resp.status == 200, f"Expected 200 for POST /mcp, got {resp.status}"
+            body = json.loads(resp.read().decode("utf-8"))
+            assert body.get("id") == req_id, f"ID mismatch: {body}"
+            return body
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> tuple[bool, dict[str, Any]]:
+        resp = self.request("tools/call", {"name": name, "arguments": arguments or {}})
+        return parse_tool_result(resp)
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+
+
+def cleanup_stale_state() -> None:
+    log("Cleaning stale run directories and active task state...")
+    for tid in (STDIO_TASK_ID, HTTP_TASK_ID):
+        tdir = REPO_ROOT / "runs" / tid
+        if tdir.exists():
+            shutil.rmtree(tdir)
+    active_file = REPO_ROOT / ".cad" / "active_task.txt"
+    if active_file.is_file():
+        active_file.unlink()
+
+
+def assert_scratch_empty(task_dir: Path) -> None:
+    scratch = task_dir / ".scratch"
+    if scratch.exists():
+        leftover = list(scratch.iterdir())
+        assert not leftover, f"Expected empty .scratch/, found: {leftover}"
+
+
+def assert_session_cleanly_shut_down(prev_pid: int | None, prev_ct: int | None) -> None:
+    cad_dir = REPO_ROOT / ".cad"
+    assert not (cad_dir / "sw_pid.txt").exists(), ".cad/sw_pid.txt still exists after shutdown"
+    assert not (cad_dir / "sw_pref_orig.txt").exists(), ".cad/sw_pref_orig.txt still exists after shutdown"
+    assert not (cad_dir / "sw_export_prefs_orig.json").exists(), ".cad/sw_export_prefs_orig.json still exists after shutdown"
+    if prev_pid is not None and prev_ct is not None:
+        cfg = sw_session.load_config(REPO_ROOT / "sworks.json")
+        assert not sw_session.is_owned_process(prev_pid, prev_ct, cfg["_sw_exe"]), (
+            f"Dedicated SolidWorks PID {prev_pid} is still alive after shutdown"
+        )
+
+
+def check_repo_invariants() -> None:
+    log("Checking core project files (sworks.json, spec.schema.json, tests/demo_spec.json)...")
+    for rel in ("sworks.json", "spec.schema.json", "tests/demo_spec.json"):
+        assert (REPO_ROOT / rel).is_file(), f"Missing required project file: {rel}"
+
+
+def run_stdio_acceptance() -> None:
+    log("=== PHASE 1: Stdio MCP Full E2E Acceptance ===")
+    task_dir = REPO_ROOT / "runs" / STDIO_TASK_ID
+    client = StdioMcpClient(EXE_PATH, REPO_ROOT)
+    owned_pid: int | None = None
+    owned_ct: int | None = None
+    try:
+        # Handshake + notification + tools/list
+        init = client.request("initialize", {"protocolVersion": "2024-11-05"})
+        assert init["result"]["serverInfo"]["name"] == "sworks-mcp"
+        client.notify("notifications/initialized")
+        tools_resp = client.request("tools/list")
+        assert len(tools_resp["result"]["tools"]) == 9
+
+        # 1. Pre-spec_init: cad_doctor & cad_session(status) succeed; cad_run_script blocked
+        is_err, doc = client.call_tool("cad_doctor")
+        assert not is_err and doc["ok"] is True, f"cad_doctor failed: {doc}"
+
+        is_err, sess = client.call_tool("cad_session", {"action": "status"})
+        assert not is_err and sess["ok"] is True, f"cad_session(status) failed: {sess}"
+        if sess["data"]["running"]:
+            # Start clean by shutting down any leftover owned instance
+            is_err, sd = client.call_tool("cad_session", {"action": "shutdown"})
+            assert not is_err and sd["ok"] is True
+
+        is_err, blocked = client.call_tool(
+            "cad_run_script", {"kind": "part", "script": "print('blocked')"}
+        )
+        assert is_err and blocked["error_code"] == "SPEC_GATE_BLOCKED", f"Expected gate block: {blocked}"
+
+        # 2. cad_spec_init with tests/demo_spec.json
+        is_err, spec_init = client.call_tool(
+            "cad_spec_init", {"spec": "tests/demo_spec.json"}
+        )
+        assert not is_err and spec_init["ok"] is True, f"cad_spec_init failed: {spec_init}"
+        assert spec_init["task_id"] == STDIO_TASK_ID
+
+        # 3. Intentional script failure -> diagnostics + .scratch/last_failed.py, no run_*.py
+        log("Testing intentional script failure and .scratch/last_failed.py...")
+        is_err, fail_res = client.call_tool(
+            "cad_run_script",
+            {"kind": "part", "script": "def broken_syntax(:\n    pass\n", "task_id": STDIO_TASK_ID},
+        )
+        assert is_err and fail_res["ok"] is False, f"Expected syntax error failure: {fail_res}"
+        assert fail_res.get("error"), f"Expected error diagnostics: {fail_res}"
+        scratch_dir = task_dir / ".scratch"
+        scratch_files = [p.name for p in scratch_dir.iterdir()]
+        assert scratch_files == ["last_failed.py"], (
+            f"Expected only last_failed.py in .scratch/, got: {scratch_files}"
+        )
+
+        # 4. Valid bracket part + cad_inspect + empty .scratch/
+        log("Building bracket.SLDPRT via Stdio MCP...")
+        is_err, brk_res = client.call_tool(
+            "cad_run_script", {"kind": "part", "script": BRACKET_SCRIPT, "task_id": STDIO_TASK_ID}
+        )
+        assert not is_err and brk_res["ok"] is True, f"bracket modeling failed: {brk_res}"
+        assert_scratch_empty(task_dir)
+
+        is_err, brk_insp = client.call_tool(
+            "cad_inspect", {"file": "bracket.SLDPRT", "task_id": STDIO_TASK_ID}
+        )
+        assert not is_err and brk_insp["ok"] is True, f"bracket inspect failed: {brk_insp}"
+        bdata = brk_insp["data"]
+        assert bdata["body_count"] == 1
+        assert abs(bdata["volume_mm3"] - 161817.345658) < 161.8
+        assert len(bdata["holes"]) == 5, f"Expected 5 holes on bracket, got {bdata['holes']}"
+
+        # 5. Valid stepped_shaft part + cad_inspect + empty .scratch/
+        log("Building stepped_shaft.SLDPRT via Stdio MCP...")
+        is_err, sh_res = client.call_tool(
+            "cad_run_script", {"kind": "part", "script": SHAFT_SCRIPT, "task_id": STDIO_TASK_ID}
+        )
+        assert not is_err and sh_res["ok"] is True, f"stepped_shaft modeling failed: {sh_res}"
+        assert_scratch_empty(task_dir)
+
+        is_err, sh_insp = client.call_tool(
+            "cad_inspect", {"file": "stepped_shaft.SLDPRT", "task_id": STDIO_TASK_ID}
+        )
+        assert not is_err and sh_insp["ok"] is True, f"stepped_shaft inspect failed: {sh_insp}"
+        sdata = sh_insp["data"]
+        assert sdata["body_count"] == 1
+        assert abs(sdata["volume_mm3"] - 24881.413816) < 24.9
+        assert len(sdata["holes"]) == 0
+
+        # 6. Intentional colliding assembly (Y=57) -> cad_verify FAILS + interference-highlight PNG
+        log("Building colliding assembly (Y=57) and verifying interference detection...")
+        is_err, bad_asm = client.call_tool(
+            "cad_run_script",
+            {"kind": "assembly", "script": make_assembly_script(57.0), "task_id": STDIO_TASK_ID},
+        )
+        assert not is_err and bad_asm["ok"] is True, f"colliding assembly script failed: {bad_asm}"
+        assert_scratch_empty(task_dir)
+
+        is_err, ver_fail = client.call_tool("cad_verify", {"task_id": STDIO_TASK_ID})
+        assert not is_err, f"cad_verify tool invocation errored: {ver_fail}"
+        assert ver_fail["passed"] is False, f"Expected cad_verify failure on collision: {ver_fail}"
+        interf_imgs = ver_fail.get("interference_images", [])
+        assert len(interf_imgs) >= 1, f"Expected interference highlight PNG(s), got: {ver_fail}"
+        for img_path in interf_imgs:
+            assert_valid_png(img_path)
+
+        # 7. Corrected flush assembly (Y=52) -> cad_verify PASSES
+        log("Building flush assembly (Y=52) and verifying pass...")
+        is_err, ok_asm = client.call_tool(
+            "cad_run_script",
+            {"kind": "assembly", "script": make_assembly_script(52.0), "task_id": STDIO_TASK_ID},
+        )
+        assert not is_err and ok_asm["ok"] is True, f"flush assembly script failed: {ok_asm}"
+        assert_scratch_empty(task_dir)
+
+        is_err, ver_ok = client.call_tool("cad_verify", {"task_id": STDIO_TASK_ID})
+        assert not is_err and ver_ok["passed"] is True, f"Expected cad_verify PASS: {ver_ok}"
+        assert (task_dir / "checks" / "report.json").is_file()
+        assert (task_dir / "checks" / "report.md").is_file()
+
+        # 8. cad_render multi-view PNGs
+        log("Rendering multi-view PNGs for bracket_shaft_asm.SLDASM...")
+        is_err, ren_res = client.call_tool(
+            "cad_render",
+            {
+                "file": "bracket_shaft_asm.SLDASM",
+                "views": ["iso", "front", "top", "right"],
+                "task_id": STDIO_TASK_ID,
+            },
+        )
+        assert not is_err and ren_res["ok"] is True, f"cad_render failed: {ren_res}"
+        rendered = ren_res["data"]["images"]
+        assert len(rendered) == 4
+        for item in rendered:
+            assert_valid_png(item["path"])
+
+        # 9. cad_export AP214 STEP + StepCheck
+        log("Exporting AP214 STEP and verifying StepCheck...")
+        is_err, exp_res = client.call_tool(
+            "cad_export",
+            {
+                "file": "bracket_shaft_asm.SLDASM",
+                "formats": ["step"],
+                "verify_step": True,
+                "task_id": STDIO_TASK_ID,
+            },
+        )
+        assert not is_err and exp_res["ok"] is True, f"cad_export failed: {exp_res}"
+        exports = exp_res["data"]["exports"]
+        assert len(exports) == 1
+        assert exports[0]["step_check"]["passed"] is True
+        assert Path(exports[0]["path"]).is_file()
+
+        # Record owned PID before finalize/shutdown
+        is_err, sess_before = client.call_tool("cad_session", {"action": "status"})
+        assert not is_err and sess_before["data"]["running"] is True
+        owned_pid = int(sess_before["data"]["pid"])
+        owned_ct = int(sess_before["data"]["creation_filetime"])
+
+        # 10. cad_finalize + cad_session(shutdown)
+        log("Finalizing Stdio task and shutting down dedicated SolidWorks...")
+        is_err, fin_res = client.call_tool(
+            "cad_finalize", {"task_id": STDIO_TASK_ID, "shutdown": False}
+        )
+        assert not is_err and fin_res["ok"] is True, f"cad_finalize failed: {fin_res}"
+        assert fin_res["scratch_removed"] is True
+        assert not (task_dir / ".scratch").exists()
+        assert Path(fin_res["manifest_path"]).is_file()
+
+        is_err, sd_res = client.call_tool("cad_session", {"action": "shutdown"})
+        assert not is_err and sd_res["ok"] is True, f"cad_session(shutdown) failed: {sd_res}"
+        assert_session_cleanly_shut_down(owned_pid, owned_ct)
+    finally:
+        client.close()
+
+
+def run_http_acceptance() -> None:
+    log("=== PHASE 2: HTTP /mcp Full E2E Acceptance (All 9 Tools) ===")
+    task_dir = REPO_ROOT / "runs" / HTTP_TASK_ID
+    client = HttpMcpClient(EXE_PATH, REPO_ROOT)
+    owned_pid: int | None = None
+    owned_ct: int | None = None
+    try:
+        client.check_get_mcp_405()
+        init = client.request("initialize", {"protocolVersion": "2025-03-26"})
+        assert init["result"]["serverInfo"]["name"] == "sworks-mcp"
+        client.notify("notifications/initialized")
+        tools_resp = client.request("tools/list")
+        assert len(tools_resp["result"]["tools"]) == 9
+
+        # 1. Pre-spec_init: doctor, session(start/status), gate block
+        is_err, doc = client.call_tool("cad_doctor")
+        assert not is_err and doc["ok"] is True, f"HTTP cad_doctor failed: {doc}"
+
+        is_err, sess_start = client.call_tool("cad_session", {"action": "start"})
+        assert not is_err and sess_start["ok"] is True, f"HTTP cad_session(start) failed: {sess_start}"
+        owned_pid = int(sess_start["data"]["pid"])
+        owned_ct = int(sess_start["data"]["creation_filetime"])
+
+        is_err, sess_st = client.call_tool("cad_session", {"action": "status"})
+        assert not is_err and sess_st["data"]["running"] is True
+
+        is_err, blocked = client.call_tool(
+            "cad_run_script", {"kind": "part", "script": "print('blocked')"}
+        )
+        assert is_err and blocked["error_code"] == "SPEC_GATE_BLOCKED"
+
+        # 2. cad_spec_init with HTTP task_id
+        http_spec = copy.deepcopy(json.loads(DEMO_SPEC_PATH.read_text(encoding="utf-8")))
+        http_spec["meta"]["task_id"] = HTTP_TASK_ID
+        is_err, spec_init = client.call_tool("cad_spec_init", {"spec": http_spec})
+        assert not is_err and spec_init["ok"] is True, f"HTTP cad_spec_init failed: {spec_init}"
+
+        # 3. Build bracket, stepped_shaft, and flush assembly
+        for kind, script in (
+            ("part", BRACKET_SCRIPT),
+            ("part", SHAFT_SCRIPT),
+            ("assembly", make_assembly_script(52.0)),
+        ):
+            is_err, res = client.call_tool(
+                "cad_run_script", {"kind": kind, "script": script, "task_id": HTTP_TASK_ID}
+            )
+            assert not is_err and res["ok"] is True, f"HTTP cad_run_script({kind}) failed: {res}"
+            assert_scratch_empty(task_dir)
+
+        # 4. cad_inspect
+        is_err, insp = client.call_tool(
+            "cad_inspect",
+            {"file": "bracket_shaft_asm.SLDASM", "include_interferences": True, "task_id": HTTP_TASK_ID},
+        )
+        assert not is_err and insp["ok"] is True, f"HTTP cad_inspect failed: {insp}"
+        assert insp["data"]["component_count"] == 2
+        assert insp["data"]["interferences"] == []
+
+        # 5. cad_verify
+        is_err, ver = client.call_tool("cad_verify", {"task_id": HTTP_TASK_ID})
+        assert not is_err and ver["passed"] is True, f"HTTP cad_verify failed: {ver}"
+
+        # 6. cad_render
+        is_err, ren = client.call_tool(
+            "cad_render",
+            {"file": "bracket_shaft_asm.SLDASM", "views": ["iso", "front"], "task_id": HTTP_TASK_ID},
+        )
+        assert not is_err and ren["ok"] is True, f"HTTP cad_render failed: {ren}"
+        for item in ren["data"]["images"]:
+            assert_valid_png(item["path"])
+
+        # 7. cad_export
+        is_err, exp = client.call_tool(
+            "cad_export",
+            {
+                "file": "bracket_shaft_asm.SLDASM",
+                "formats": ["step"],
+                "verify_step": True,
+                "task_id": HTTP_TASK_ID,
+            },
+        )
+        assert not is_err and exp["ok"] is True, f"HTTP cad_export failed: {exp}"
+        assert exp["data"]["exports"][0]["step_check"]["passed"] is True
+
+        # 8. cad_finalize(shutdown=True)
+        log("Finalizing HTTP task with shutdown=True...")
+        is_err, fin = client.call_tool(
+            "cad_finalize", {"task_id": HTTP_TASK_ID, "shutdown": True}
+        )
+        assert not is_err and fin["ok"] is True, f"HTTP cad_finalize failed: {fin}"
+        assert fin["scratch_removed"] is True
+        assert not (task_dir / ".scratch").exists()
+        assert Path(fin["manifest_path"]).is_file()
+        assert_session_cleanly_shut_down(owned_pid, owned_ct)
+    finally:
+        client.close()
+
+
+def main() -> int:
+    assert EXE_PATH.is_file(), f"Release binary missing: {EXE_PATH}"
+    check_repo_invariants()
+    cleanup_stale_state()
+    run_stdio_acceptance()
+    run_http_acceptance()
+    log("ALL E2E ACCEPTANCE CHECKS PASSED (Stdio MCP + HTTP /mcp + SolidWorks 2021-2026)!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

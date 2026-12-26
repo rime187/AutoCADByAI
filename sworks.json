@@ -1,0 +1,9 @@
+{
+  "solidworks_version": "auto",
+  "solidworks_dir": "auto",
+  "python": "auto",
+  "runs_dir": "runs",
+  "python_timeout_secs": 300,
+  "sw_connect_timeout_secs": 180,
+  "sw_memory_recycle_gb": 3.5
+}

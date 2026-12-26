@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "sworks-mcp": {
+      "command": "./target/release/sworks-mcp.exe",
+      "args": [
+        "serve",
+        "--stdio"
+      ]
+    }
+  }
+}

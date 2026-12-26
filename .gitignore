@@ -1,0 +1,16 @@
+# Runtime & build outputs
+target/
+runs/
+.cad/
+.scratch/
+__pycache__/
+*.pyc
+~$*
+
+# External customer/vendor CAD inputs
+inbox/
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+*.user

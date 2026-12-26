@@ -1,0 +1,7 @@
+{
+  "name": "sworks-mcp",
+  "version": "0.1.0",
+  "description": "SolidWorks 2021-2026 3D CAD modeling, assembly, verification, rendering, and AP214 STEP export via Rust MCP + Python sw_kit.",
+  "skills": "./skills",
+  "mcpServers": "./.mcp.json"
+}
