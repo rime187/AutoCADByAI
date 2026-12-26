@@ -14,6 +14,7 @@
   <img src="https://img.shields.io/badge/SolidWorks-2021--2026-red.svg" alt="SolidWorks 2021-2026" />
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg" alt="Platform: Windows x64" />
   <img src="https://img.shields.io/badge/MCP-Stdio%20%7C%20Streamable%20HTTP-22C55E.svg" alt="MCP: Stdio | Streamable HTTP" />
+  <a href="https://glama.ai/mcp/servers/rime187/sworks-mcp"><img src="https://glama.ai/mcp/servers/rime187/sworks-mcp/badges/score.svg" alt="sworks-mcp MCP server on Glama" /></a>
 </p>
 
 **`sworks-mcp`** 是一个轻量级、**契约优先（Spec-First）** 的 **Rust MCP 服务端**（`sworks-mcp.exe`，约 5.6 MB），搭配极薄的 **Python `win32com` SolidWorks 2021–2026 运行时**（`sw_kit`）、JSON Schema Draft 2020-12 硬门禁与 3 份 Agent Skills，面向 AI Agent 提供三维机械零件建模、装配、几何/孔位/干涉校核、多视角渲染与 AP214 STEP / STL 导出闭环能力。
@@ -297,6 +298,17 @@ python tests/e2e_sw.py
 
 - **包含**：**SolidWorks 2021–2026** 三维核心闭环（`.SLDPRT`、`.SLDASM`、`cad_verify`、多视角 PNG 渲染、AP214 STEP + `StepCheck`、单文件 STL）。
 - **暂不包含**：2D 工程图（`.SLDDRW` / DXF / PDF / 明细表）与外来 STEP 逆向特征识别。
+
+## Glama MCP 目录
+
+在安装之前，你可以前往 [Glama MCP 目录页](https://glama.ai/mcp/servers/rime187/sworks-mcp) 预览 `sworks-mcp`：
+
+- 查看服务元数据、开源协议及质量/维护评分
+- 使用 [MCP Inspector](https://glama.ai/mcp/inspector) 在线探索和调试 MCP 服务
+
+<a href="https://glama.ai/mcp/servers/rime187/sworks-mcp">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/rime187/sworks-mcp/badges/card.svg" alt="sworks-mcp MCP server – quality and maintenance score on Glama" />
+</a>
 
 ## 开源协议
 

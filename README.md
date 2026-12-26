@@ -14,6 +14,7 @@
   <img src="https://img.shields.io/badge/SolidWorks-2021--2026-red.svg" alt="SolidWorks 2021-2026" />
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg" alt="Platform: Windows x64" />
   <img src="https://img.shields.io/badge/MCP-Stdio%20%7C%20Streamable%20HTTP-22C55E.svg" alt="MCP: Stdio | Streamable HTTP" />
+  <a href="https://glama.ai/mcp/servers/rime187/sworks-mcp"><img src="https://glama.ai/mcp/servers/rime187/sworks-mcp/badges/score.svg" alt="sworks-mcp MCP server on Glama" /></a>
 </p>
 
 **`sworks-mcp`** is a lightweight, **Spec-First** **Rust MCP server** (`sworks-mcp.exe`, ~5.6 MB) paired with a thin **Python `win32com` SolidWorks 2021–2026 runtime** (`sw_kit`), JSON Schema Draft 2020-12 contract gating, and 3 Agent Skills for AI-driven 3D mechanical modeling, assembly, geometry & interference verification, multi-view rendering, and AP214 STEP / STL export.
@@ -297,6 +298,17 @@ python tests/e2e_sw.py
 
 - **Included**: 3D core loop (`.SLDPRT`, `.SLDASM`, `cad_verify`, multi-view PNG renders, AP214 STEP + `StepCheck`, single-file STL) across **SolidWorks 2021–2026**.
 - **Excluded in v1**: 2D `.SLDDRW` drawings / DXF / PDF / BOM tables and external STEP reverse-engineering.
+
+## Glama MCP Listing
+
+Explore `sworks-mcp` on the [Glama MCP Server Directory](https://glama.ai/mcp/servers/rime187/sworks-mcp) before installing — you can:
+
+- browse the server's metadata, license, and quality/maintenance score
+- inspect and test MCP servers using [MCP Inspector](https://glama.ai/mcp/inspector)
+
+<a href="https://glama.ai/mcp/servers/rime187/sworks-mcp">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/rime187/sworks-mcp/badges/card.svg" alt="sworks-mcp MCP server – quality and maintenance score on Glama" />
+</a>
 
 ## License
 
