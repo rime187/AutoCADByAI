@@ -15,6 +15,7 @@
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg" alt="Platform: Windows x64" />
   <img src="https://img.shields.io/badge/MCP-Stdio%20%7C%20Streamable%20HTTP-22C55E.svg" alt="MCP: Stdio | Streamable HTTP" />
   <a href="https://glama.ai/mcp/servers/rime187/sworks-mcp"><img src="https://glama.ai/mcp/servers/rime187/sworks-mcp/badges/score.svg" alt="sworks-mcp MCP server on Glama" /></a>
+  <a href="https://www.tensorblock.co/mcp/servers/github-rime187-sworks-mcp-1f574d66"><img src="https://mcp-index.tensorblock.co/v1/servers/github-rime187-sworks-mcp-1f574d66/badge.svg" alt="Indexed on TensorBlock MCP Index" /></a>
 </p>
 
 **`sworks-mcp`** 是一个轻量级、**契约优先（Spec-First）** 的 **Rust MCP 服务端**（`sworks-mcp.exe`，约 5.6 MB），搭配极薄的 **Python `win32com` SolidWorks 2021–2026 运行时**（`sw_kit`）、JSON Schema Draft 2020-12 硬门禁与 3 份 Agent Skills，面向 AI Agent 提供三维机械零件建模、装配、几何/孔位/干涉校核、多视角渲染与 AP214 STEP / STL 导出闭环能力。
