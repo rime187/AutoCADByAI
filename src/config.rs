@@ -1,9 +1,14 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::ffi::OsStr;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf, Prefix};
+#[cfg(windows)]
+use std::path::{Component, Prefix};
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use windows_sys::Win32::Globalization::{GetACP, WideCharToMultiByte, CP_ACP};
+#[cfg(windows)]
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
@@ -11,6 +16,7 @@ use windows_sys::Win32::System::Registry::{
 
 pub const MIN_SW_YEAR: u16 = 2021;
 pub const MAX_SW_YEAR: u16 = 2026;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const SUPPORTED_SW_YEARS: [u16; 6] = [2021, 2022, 2023, 2024, 2025, 2026];
 
 fn default_auto() -> String { "auto".into() }
@@ -81,6 +87,7 @@ pub fn parse_sw_version_year(raw: &str) -> Result<Option<u16>> {
     Ok(Some(yr))
 }
 
+#[cfg(windows)]
 fn reg_read_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
     let wide_key: Vec<u16> = OsStr::new(subkey).encode_wide().chain(Some(0)).collect();
     let mut hkey: HKEY = std::ptr::null_mut();
@@ -99,6 +106,7 @@ fn reg_read_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
     res.filter(|s| !s.is_empty())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_local_server_exe(raw: &str) -> Option<PathBuf> {
     let t = raw.trim();
     if let Some(rest) = t.strip_prefix('"') {
@@ -115,6 +123,7 @@ pub fn parse_local_server_exe(raw: &str) -> Option<PathBuf> {
     first.to_ascii_lowercase().ends_with(".exe").then(|| PathBuf::from(first))
 }
 
+#[cfg(windows)]
 pub fn discover_solidworks_installs() -> Vec<SwInstallInfo> {
     let mut found: Vec<SwInstallInfo> = Vec::new();
     let mut push = |exe: PathBuf, year: Option<u16>, source: String| {
@@ -157,10 +166,17 @@ pub fn discover_solidworks_installs() -> Vec<SwInstallInfo> {
     found
 }
 
+#[cfg(not(windows))]
+pub fn discover_solidworks_installs() -> Vec<SwInstallInfo> {
+    Vec::new()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_windowsapps_stub(p: &Path) -> bool {
     p.display().to_string().to_ascii_lowercase().contains(r"\microsoft\windowsapps\")
 }
 
+#[cfg(windows)]
 pub fn discover_python_exe() -> Option<PathBuf> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -191,13 +207,29 @@ pub fn discover_python_exe() -> Option<PathBuf> {
     cands.into_iter().find(|p| p.is_file() && !is_windowsapps_stub(p))
 }
 
+#[cfg(not(windows))]
+pub fn discover_python_exe() -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        for name in ["python3", "python"] {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 impl AppConfig {
     pub fn resolved_python(&self) -> String {
         let raw = self.python.trim();
         if !raw.is_empty() && !raw.eq_ignore_ascii_case("auto") {
             return raw.to_string();
         }
-        discover_python_exe().map(|p| p.display().to_string()).unwrap_or_else(|| "python.exe".into())
+        discover_python_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| if cfg!(windows) { "python.exe".into() } else { "python3".into() })
     }
 
     pub fn resolve_solidworks(&self) -> Result<SwInstallInfo> {
@@ -273,8 +305,19 @@ pub struct CheckedPathEntry { pub path: String, pub ansi_bytes: usize, pub statu
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PathCheckReport { pub acp: u32, pub max_bytes: usize, pub status: PathLengthStatus, pub checked_paths: Vec<CheckedPathEntry> }
 
+#[cfg(windows)]
+fn current_acp() -> u32 {
+    unsafe { GetACP() }
+}
+
+#[cfg(not(windows))]
+fn current_acp() -> u32 {
+    65001
+}
+
+#[cfg(windows)]
 pub fn ansi_byte_len_os(s: &OsStr) -> Result<(u32, usize)> {
-    let acp = unsafe { GetACP() };
+    let acp = current_acp();
     let wide: Vec<u16> = s.encode_wide().collect();
     if wide.is_empty() { return Ok((acp, 0)); }
     let len = unsafe {
@@ -284,12 +327,17 @@ pub fn ansi_byte_len_os(s: &OsStr) -> Result<(u32, usize)> {
     Ok((acp, len as usize))
 }
 
+#[cfg(not(windows))]
+pub fn ansi_byte_len_os(s: &OsStr) -> Result<(u32, usize)> {
+    Ok((65001, s.to_string_lossy().len()))
+}
+
 pub fn classify_ansi_path_bytes(bytes: usize) -> PathLengthStatus {
     if bytes >= 260 { PathLengthStatus::Fail } else if bytes >= 223 { PathLengthStatus::Warn } else { PathLengthStatus::Ok }
 }
 
 pub fn check_model_paths(paths: &[PathBuf]) -> Result<PathCheckReport> {
-    let acp = unsafe { GetACP() };
+    let acp = current_acp();
     let (mut max_bytes, mut status) = (0usize, PathLengthStatus::Ok);
     let mut checked_paths = Vec::with_capacity(paths.len());
     for p in paths {
@@ -420,30 +468,58 @@ pub fn validate_path_no_traversal(file: &str) -> Result<()> {
             bail!("Reserved Windows device name '{seg}' is forbidden in '{file}'");
         }
     }
-    let (mut has_prefix, mut has_root) = (false, false);
-    for comp in Path::new(raw).components() {
-        match comp {
-            Component::ParentDir => bail!("Path traversal ('..') is forbidden in '{file}'"),
-            Component::Prefix(p) => {
-                if matches!(p.kind(), Prefix::DeviceNS(_)) {
-                    bail!("Win32 device namespace paths are forbidden in '{file}'");
+    #[cfg(windows)]
+    {
+        let (mut has_prefix, mut has_root) = (false, false);
+        for comp in Path::new(raw).components() {
+            match comp {
+                Component::ParentDir => bail!("Path traversal ('..') is forbidden in '{file}'"),
+                Component::Prefix(p) => {
+                    if matches!(p.kind(), Prefix::DeviceNS(_)) {
+                        bail!("Win32 device namespace paths are forbidden in '{file}'");
+                    }
+                    has_prefix = true;
                 }
-                has_prefix = true;
-            }
-            Component::RootDir => has_root = true,
-            Component::Normal(os) => {
-                let s = os.to_string_lossy();
-                if s.contains(['<', '>', ':', '"', '|', '?', '*']) {
-                    bail!("Forbidden Windows filename characters in '{file}'");
+                Component::RootDir => has_root = true,
+                Component::Normal(os) => {
+                    let s = os.to_string_lossy();
+                    if s.contains(['<', '>', ':', '"', '|', '?', '*']) {
+                        bail!("Forbidden Windows filename characters in '{file}'");
+                    }
                 }
+                Component::CurDir => {}
             }
-            Component::CurDir => {}
+        }
+        if has_prefix && !has_root { bail!("Drive-relative paths are forbidden in '{file}'"); }
+    }
+    #[cfg(not(windows))]
+    {
+        if raw.starts_with(r"\\.\") || raw.starts_with("//./") {
+            bail!("Win32 device namespace paths are forbidden in '{file}'");
+        }
+        let body = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        let rest = if body.len() >= 2 && body.as_bytes()[0].is_ascii_alphabetic() && body.as_bytes()[1] == b':' {
+            let after = &body[2..];
+            if !after.starts_with(['/', '\\']) {
+                bail!("Drive-relative paths are forbidden in '{file}'");
+            }
+            after
+        } else {
+            body
+        };
+        for seg in rest.split(['/', '\\']) {
+            if seg == ".." {
+                bail!("Path traversal ('..') is forbidden in '{file}'");
+            }
+            if seg.contains(['<', '>', ':', '"', '|', '?', '*']) {
+                bail!("Forbidden Windows filename characters in '{file}'");
+            }
         }
     }
-    if has_prefix && !has_root { bail!("Drive-relative paths are forbidden in '{file}'"); }
     Ok(())
 }
 
+#[cfg(windows)]
 fn norm_win_components(p: &Path) -> Vec<String> {
     let raw = p.display().to_string();
     let stripped = raw.trim().trim_start_matches(r"\\?\");
@@ -451,6 +527,17 @@ fn norm_win_components(p: &Path) -> Vec<String> {
         .components()
         .filter(|c| !matches!(c, Component::CurDir))
         .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn norm_win_components(p: &Path) -> Vec<String> {
+    let raw = p.display().to_string();
+    let stripped = raw.trim().trim_start_matches(r"\\?\");
+    stripped
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(|s| s.to_ascii_lowercase())
         .collect()
 }
 
@@ -564,7 +651,7 @@ mod tests {
         }
         assert_eq!(sanitize_task_stem("CON"), "ext_model_drw");
         assert_eq!(sanitize_task_stem("com1"), "ext_model_drw");
-        for ok in ["bracket.SLDPRT", "models/bracket.SLDPRT", "./models/bracket.SLDPRT", "D:\\temp\\bracket.SLDPRT", "connector.SLDPRT"] {
+        for ok in ["bracket.SLDPRT", "models/bracket.SLDPRT", "./models/bracket.SLDPRT", "D:\\temp\\bracket.SLDPRT", "/tmp/linux_dir/bracket.SLDPRT", "connector.SLDPRT"] {
             assert!(validate_path_no_traversal(ok).is_ok(), "{ok}");
         }
         assert!(path_is_within(Path::new(r"d:\Work\runs\demo\models\a.SLDPRT"), Path::new(r"D:\work\RUNS\demo")));

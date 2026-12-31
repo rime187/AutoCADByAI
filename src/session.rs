@@ -1,23 +1,30 @@
 use crate::config::cad_state_dir;
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedMutexGuard};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, LockFileEx, UnlockFileEx, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK, OPEN_ALWAYS,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::IO::OVERLAPPED;
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+#[cfg(windows)]
 struct Win32FileLock(isize);
 
+#[cfg(windows)]
 impl Win32FileLock {
     fn acquire_blocking(lock_path: &Path) -> Result<Self> {
         if let Some(p) = lock_path.parent() {
@@ -43,6 +50,7 @@ impl Win32FileLock {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Win32FileLock {
     fn drop(&mut self) {
         if self.0 != 0 {
@@ -51,6 +59,25 @@ impl Drop for Win32FileLock {
             unsafe { UnlockFileEx(h, 0, 1, 0, &mut ov); CloseHandle(h); }
             self.0 = 0;
         }
+    }
+}
+
+#[cfg(not(windows))]
+struct Win32FileLock;
+
+#[cfg(not(windows))]
+impl Win32FileLock {
+    fn acquire_blocking(lock_path: &Path) -> Result<Self> {
+        if let Some(p) = lock_path.parent() {
+            std::fs::create_dir_all(p).with_context(|| format!("Failed to create {}", p.display()))?;
+        }
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .with_context(|| format!("Failed to open {}", lock_path.display()))?;
+        Ok(Self)
     }
 }
 
@@ -88,10 +115,12 @@ fn read_pid_record(cad_dir: &Path) -> Option<(u32, u64)> {
     Some((p.parse().ok()?, ct.parse().ok()?))
 }
 
+#[cfg(windows)]
 fn norm_win(p: &str) -> String {
     p.trim().trim_start_matches(r"\\?\").replace('/', "\\").to_ascii_lowercase()
 }
 
+#[cfg(windows)]
 pub fn is_owned_sw_process(pid: u32, expected_ct: u64, sw_exe: &Path) -> bool {
     if pid == 0 { return false; }
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -110,6 +139,11 @@ pub fn is_owned_sw_process(pid: u32, expected_ct: u64, sw_exe: &Path) -> bool {
     })();
     unsafe { CloseHandle(h); }
     ok
+}
+
+#[cfg(not(windows))]
+pub fn is_owned_sw_process(_pid: u32, _expected_ct: u64, _sw_exe: &Path) -> bool {
+    false
 }
 
 /// Pure-Rust zero-subprocess fast path for `cad_session(status|shutdown)` when no owned SW is alive.

@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows (Rust + sw_kit)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pywin32
+        run: python -m pip install --upgrade pip pywin32
+
+      - name: Lint Rust targets with Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust unit and integration tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Run Python sw_kit unit tests
+        run: python -m unittest tests/test_sw_kit.py -v
+
+  linux-docker-mcp:
+    name: Linux & Docker MCP Introspection
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Lint Rust targets with Clippy (Linux)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust unit tests (Linux)
+        run: cargo test --bins --locked
+
+      - name: Build Linux Docker image
+        run: docker build -t sworks-mcp:ci .
+
+      - name: Smoke-test MCP Stdio introspection in Docker container
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          requests = [
+              {
+                  "jsonrpc": "2.0",
+                  "id": 1,
+                  "method": "initialize",
+                  "params": {
+                      "protocolVersion": "2025-03-26",
+                      "capabilities": {},
+                      "clientInfo": {"name": "ci-smoke", "version": "1.0.0"},
+                  },
+              },
+              {"jsonrpc": "2.0", "method": "notifications/initialized"},
+              {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+              {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
+              {"jsonrpc": "2.0", "id": 4, "method": "prompts/list", "params": {}},
+          ]
+          payload = "\n".join(json.dumps(r) for r in requests) + "\n"
+
+          proc = subprocess.run(
+              ["docker", "run", "-i", "--rm", "sworks-mcp:ci"],
+              input=payload,
+              text=True,
+              capture_output=True,
+              timeout=30,
+              check=True,
+          )
+
+          lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+          assert len(lines) == 4, f"Expected 4 JSON-RPC responses, got {len(lines)}: {lines}"
+          by_id = {msg["id"]: msg for msg in (json.loads(line) for line in lines)}
+
+          init_res = by_id[1]["result"]
+          assert init_res["serverInfo"]["name"] == "sworks-mcp", init_res
+          instructions = init_res.get("instructions", "")
+          assert isinstance(instructions, str) and len(instructions.strip()) > 0, "Missing initialize instructions"
+
+          tools = by_id[2]["result"]["tools"]
+          assert len(tools) == 10, f"Expected 10 tools, got {len(tools)}"
+          for tool in tools:
+              ann = tool.get("annotations")
+              assert isinstance(ann, dict), f"Missing annotations on {tool.get('name')}"
+              for hint in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                  assert isinstance(ann.get(hint), bool), f"Missing boolean {hint} on {tool.get('name')}"
+
+          assert by_id[3]["result"]["resources"] == []
+          assert by_id[4]["result"]["prompts"] == []
+          print(f"MCP Docker Stdio introspection OK: {len(tools)} tools, instructions={len(instructions)} chars")
+          PY

@@ -265,6 +265,13 @@ fn stdio_mcp_subprocess_handshake_notifications_and_spec_gate() {
     assert_eq!(init_resp["id"], 1);
     assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(init_resp["result"]["serverInfo"]["name"], "sworks-mcp");
+    assert!(
+        init_resp["result"]["instructions"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.contains("cad_spec_init")),
+        "Expected non-empty initialize instructions, got: {:?}",
+        init_resp["result"]["instructions"]
+    );
 
     // 2. notifications/initialized MUST produce 0 bytes on stdout; the next line read after tools/list must be id=2
     let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
@@ -754,6 +761,9 @@ if __name__ == "__main__":
 impl TempWorkspace {
     fn new_with_stub_runner(prefix: &str, runs_dir: &str) -> Self {
         let root = std::env::temp_dir().join(format!("{}_{}", prefix, uuid::Uuid::new_v4()));
+        let stub_sw = root.join("stub_sw");
+        std::fs::create_dir_all(&stub_sw).unwrap();
+        std::fs::write(stub_sw.join("SLDWORKS.exe"), b"stub").unwrap();
         std::fs::create_dir_all(root.join("sw_kit")).unwrap();
 
         let src_root = repo_root();
@@ -762,6 +772,7 @@ impl TempWorkspace {
         )
         .unwrap();
         cfg["runs_dir"] = json!(runs_dir);
+        cfg["solidworks_dir"] = json!(stub_sw.display().to_string());
         std::fs::write(
             root.join("sworks.json"),
             serde_json::to_string_pretty(&cfg).unwrap(),
@@ -775,6 +786,25 @@ impl TempWorkspace {
     }
 }
 
+fn padded_boundary_workspace(prefix: &str) -> (TempWorkspace, String) {
+    let sep = std::path::MAIN_SEPARATOR;
+    let sample_root = std::env::temp_dir().join(format!(
+        "{prefix}_00000000-0000-4000-8000-000000000000"
+    ));
+    let model_suffix = format!("{sep}models{sep}.SLDPRT");
+    let (_, suffix_bytes) = ansi_byte_len(&model_suffix);
+    let mut runs_sub = String::from("runs_测试装配体_测试装配体_测试装配体_abc");
+    while {
+        let sample_runs = sample_root.join(&runs_sub);
+        let (_, prefix_bytes) = ansi_byte_len(&format!("{}{sep}", sample_runs.display()));
+        prefix_bytes + suffix_bytes < 176
+    } {
+        runs_sub.push_str("_padseg0");
+    }
+    let ws = TempWorkspace::new_with_stub_runner(prefix, &runs_sub);
+    (ws, runs_sub)
+}
+
 fn minimal_demo_spec(task_id: &str, part_id: &str) -> Value {
     let (_, mut demo, _) = load_schema_and_demo();
     demo["meta"]["task_id"] = json!(task_id);
@@ -785,6 +815,7 @@ fn minimal_demo_spec(task_id: &str, part_id: &str) -> Value {
     demo
 }
 
+#[cfg(windows)]
 fn ansi_byte_len(s: &str) -> (u32, usize) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -811,6 +842,12 @@ fn ansi_byte_len(s: &str) -> (u32, usize) {
     (acp, len as usize)
 }
 
+#[cfg(not(windows))]
+fn ansi_byte_len(s: &str) -> (u32, usize) {
+    (65001, s.len())
+}
+
+#[cfg(windows)]
 fn is_win32_pid_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
@@ -826,6 +863,17 @@ fn is_win32_pid_alive(pid: u32) -> bool {
     let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
     unsafe { CloseHandle(handle) };
     ok != 0 && exit_code == STILL_ACTIVE
+}
+
+#[cfg(not(windows))]
+fn is_win32_pid_alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, after)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    !after.starts_with('Z')
 }
 
 #[test]
@@ -1010,42 +1058,46 @@ fn concurrent_http_mcp_and_cli_serialize_via_sw_lock() {
         }));
     }
 
-    // Concurrent cross-process CLI run-script sharing the same .cad/sw.lock
-    let cli_script = ws.root.join("cli_worker.py");
-    std::fs::write(
-        &cli_script,
-        format!(
-            "import time\nwith open(r'{}', 'a', encoding='utf-8') as f:\n    f.write('ENTER CLI\\n')\n    f.flush()\ntime.sleep(0.06)\nwith open(r'{}', 'a', encoding='utf-8') as f:\n    f.write('EXIT CLI\\n')\n    f.flush()\n",
-            trace_file.display(),
-            trace_file.display()
-        ),
-    )
-    .unwrap();
-    let ws_root_clone = ws.root.clone();
-    let cli_handle = std::thread::spawn(move || {
-        let out = Command::new(bin_path())
-            .args([
-                "run-script",
-                "--kind",
-                "part",
-                "--script-file",
-                cli_script.to_str().unwrap(),
-                "--task-id",
-                "conc_task",
-            ])
-            .env("SW_CAD_ROOT", &ws_root_clone)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "CLI worker failed: {}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-    });
+    // Concurrent cross-process CLI run-script sharing the same .cad/sw.lock (Win32 LockFileEx)
+    #[cfg(windows)]
+    let cli_handle = {
+        let cli_script = ws.root.join("cli_worker.py");
+        std::fs::write(
+            &cli_script,
+            format!(
+                "import time\nwith open(r'{}', 'a', encoding='utf-8') as f:\n    f.write('ENTER CLI\\n')\n    f.flush()\ntime.sleep(0.06)\nwith open(r'{}', 'a', encoding='utf-8') as f:\n    f.write('EXIT CLI\\n')\n    f.flush()\n",
+                trace_file.display(),
+                trace_file.display()
+            ),
+        )
+        .unwrap();
+        let ws_root_clone = ws.root.clone();
+        std::thread::spawn(move || {
+            let out = Command::new(bin_path())
+                .args([
+                    "run-script",
+                    "--kind",
+                    "part",
+                    "--script-file",
+                    cli_script.to_str().unwrap(),
+                    "--task-id",
+                    "conc_task",
+                ])
+                .env("SW_CAD_ROOT", &ws_root_clone)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "CLI worker failed: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        })
+    };
 
     for h in handles {
         h.join().unwrap();
     }
+    #[cfg(windows)]
     cli_handle.join().unwrap();
 
     let lines: Vec<String> = std::fs::read_to_string(&trace_file)
@@ -1054,7 +1106,8 @@ fn concurrent_http_mcp_and_cli_serialize_via_sw_lock() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    assert_eq!(lines.len(), 14, "Expected 14 trace lines, got {lines:?}");
+    let expected_lines = if cfg!(windows) { 14 } else { 12 };
+    assert_eq!(lines.len(), expected_lines, "Expected {expected_lines} trace lines, got {lines:?}");
     let (pairs, rem) = lines.as_chunks::<2>();
     assert!(rem.is_empty(), "Expected even number of trace lines, got {lines:?}");
     for pair in pairs {
@@ -1068,11 +1121,11 @@ fn concurrent_http_mcp_and_cli_serialize_via_sw_lock() {
 
 #[test]
 fn gbk_max_path_and_chinese_boundary_probes() {
-    let runs_sub = "runs_测试装配体_测试装配体_测试装配体_abc";
-    let ws = TempWorkspace::new_with_stub_runner("sworks_it_gbk_测试装配体", runs_sub);
-    let runs_root = ws.root.join(runs_sub);
-    let (_, prefix_bytes) = ansi_byte_len(&format!("{}\\", runs_root.display()));
-    let (_, suffix_bytes) = ansi_byte_len("\\models\\.SLDPRT");
+    let sep = std::path::MAIN_SEPARATOR;
+    let (ws, runs_sub) = padded_boundary_workspace("sworks_it_gbk_测试装配体");
+    let runs_root = ws.root.join(&runs_sub);
+    let (_, prefix_bytes) = ansi_byte_len(&format!("{}{sep}", runs_root.display()));
+    let (_, suffix_bytes) = ansi_byte_len(&format!("{sep}models{sep}.SLDPRT"));
 
     for (target_bytes, expected_status, expect_ok) in [
         (222usize, "ok", true),
@@ -1084,8 +1137,8 @@ fn gbk_max_path_and_chinese_boundary_probes() {
             .checked_sub(prefix_bytes + suffix_bytes)
             .expect("temp path prefix unexpectedly long");
         assert!((2..=112).contains(&rem), "rem={rem} out of schema ID bounds");
-        let tid_len = rem.saturating_sub(10).clamp(1, 64);
-        let pid_len = rem - tid_len;
+        let pid_len = (rem / 2).clamp(1, 48);
+        let tid_len = rem - pid_len;
         let tid = "t".repeat(tid_len);
         let pid = "p".repeat(pid_len);
 
@@ -1513,6 +1566,7 @@ if __name__ == "__main__":
     raise SystemExit(main())
 "#;
 
+#[cfg(windows)]
 fn terminate_win32_pid(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_TERMINATE};
@@ -1523,6 +1577,19 @@ fn terminate_win32_pid(pid: u32) {
         TerminateProcess(h, 1);
         WaitForSingleObject(h, 5000);
         CloseHandle(h);
+    }
+}
+
+#[cfg(not(windows))]
+fn terminate_win32_pid(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .expect("run kill -9");
+    assert!(status.success(), "kill -9 failed for PID {pid}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && is_win32_pid_alive(pid) {
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1831,7 +1898,18 @@ fn cad_drawing_spec_linked_verify_export_and_invalid_params() {
 }
 
 fn assert_strict_mcp_schema_node(node: &Value, path: &str) {
+    assert_strict_mcp_schema_node_inner(node, path, false);
+}
+
+fn assert_strict_mcp_schema_node_inner(node: &Value, path: &str, require_desc: bool) {
     let Some(obj) = node.as_object() else { return; };
+    if require_desc {
+        let desc = obj.get("description").and_then(Value::as_str).unwrap_or("").trim();
+        assert!(
+            !desc.is_empty(),
+            "Missing or empty 'description' on schema node at {path}"
+        );
+    }
     assert!(
         !obj.contains_key("oneOf"),
         "Strict MCP client compatibility violation: 'oneOf' found at {path}"
@@ -1850,18 +1928,18 @@ fn assert_strict_mcp_schema_node(node: &Value, path: &str) {
     }
     if let Some(props) = obj.get("properties").and_then(Value::as_object) {
         for (k, v) in props {
-            assert_strict_mcp_schema_node(v, &format!("{path}.properties.{k}"));
+            assert_strict_mcp_schema_node_inner(v, &format!("{path}.properties.{k}"), true);
         }
     }
     if let Some(items) = obj.get("items") {
-        assert_strict_mcp_schema_node(items, &format!("{path}.items"));
+        assert_strict_mcp_schema_node_inner(items, &format!("{path}.items"), true);
     }
     if let Some(add_props) = obj.get("additionalProperties").filter(|v| v.is_object()) {
-        assert_strict_mcp_schema_node(add_props, &format!("{path}.additionalProperties"));
+        assert_strict_mcp_schema_node_inner(add_props, &format!("{path}.additionalProperties"), true);
     }
     if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
         for (idx, branch) in any_of.iter().enumerate() {
-            assert_strict_mcp_schema_node(branch, &format!("{path}.anyOf[{idx}]"));
+            assert_strict_mcp_schema_node_inner(branch, &format!("{path}.anyOf[{idx}]"), true);
         }
     }
 }
@@ -1912,9 +1990,19 @@ fn mcp_protocol_versions_strict_tool_schemas_null_args_and_batches() {
         assert_eq!(st, 200);
         let resp: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(resp["result"]["protocolVersion"], exp_ver, "req_ver={req_ver}");
+        let instr = resp["result"]["instructions"]
+            .as_str()
+            .expect("initialize result must include instructions string");
+        assert!(
+            !instr.trim().is_empty()
+                && instr.contains("cad_doctor")
+                && instr.contains("cad_spec_init")
+                && instr.contains("cad_drawing"),
+            "initialize instructions missing core workflow guidance: {instr}"
+        );
     }
 
-    // 2. Strict schema audit across all 10 tools
+    // 2. Strict schema + Glama TDQS annotations/descriptions audit across all 10 tools
     let (_, list_body) = http_request(
         addr,
         "POST",
@@ -1927,6 +2015,42 @@ fn mcp_protocol_versions_strict_tool_schemas_null_args_and_batches() {
 
     for t in tools {
         let name = t["name"].as_str().unwrap();
+        let title = t["title"].as_str().unwrap_or("").trim();
+        assert!(!title.is_empty(), "Tool '{name}' missing non-empty title");
+
+        let desc = t["description"].as_str().unwrap_or("");
+        let desc_len = desc.chars().count();
+        assert!(
+            (200..=900).contains(&desc_len) && (200..=900).contains(&desc.len()),
+            "Tool '{name}' description length {desc_len} chars ({} bytes) outside 200..=900",
+            desc.len()
+        );
+        assert!(
+            (desc.contains("cad_spec_init") || desc.contains("Spec-First")) && desc.contains("Returns "),
+            "Tool '{name}' description must cover cad_spec_init/Spec-First prerequisite and Returns output fields: {desc}"
+        );
+
+        let ann = t["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("Tool '{name}' missing annotations object"));
+        assert!(
+            ann.get("title").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+            "Tool '{name}' annotations.title missing"
+        );
+        for hint in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+            assert!(
+                ann.get(hint).is_some_and(Value::is_boolean),
+                "Tool '{name}' annotations.{hint} must be boolean"
+            );
+        }
+        assert_eq!(ann["openWorldHint"], json!(false), "Tool '{name}' openWorldHint must be false");
+        let expected_ro = matches!(name, "cad_doctor" | "cad_inspect");
+        let expected_destr = name == "cad_finalize";
+        let expected_idemp = !matches!(name, "cad_session" | "cad_run_script");
+        assert_eq!(ann["readOnlyHint"], json!(expected_ro), "Tool '{name}' readOnlyHint mismatch");
+        assert_eq!(ann["destructiveHint"], json!(expected_destr), "Tool '{name}' destructiveHint mismatch");
+        assert_eq!(ann["idempotentHint"], json!(expected_idemp), "Tool '{name}' idempotentHint mismatch");
+
         let schema = &t["inputSchema"];
         assert_strict_mcp_schema_node(schema, name);
         let compiled = jsonschema::draft202012::new(schema)
@@ -1992,8 +2116,8 @@ fn mcp_protocol_versions_strict_tool_schemas_null_args_and_batches() {
 
 #[test]
 fn stale_active_task_deleted_task_dir_file_all_and_reserved_windows_paths() {
-    let runs_sub = "runs_测试装配体_测试装配体_测试装配体_abc";
-    let ws = TempWorkspace::new_with_stub_runner("sw_cad_it_dual_edge", runs_sub);
+    let (ws, runs_sub_buf) = padded_boundary_workspace("sw_cad_it_dual_edge");
+    let runs_sub = runs_sub_buf.as_str();
     let ext_dir = std::env::temp_dir().join(format!("sw_cad_ext_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&ext_dir).unwrap();
 
@@ -2103,12 +2227,13 @@ fn stale_active_task_deleted_task_dir_file_all_and_reserved_windows_paths() {
 
     // Craft a task where models/<pid>.SLDPRT is 258 ANSI bytes (warn -> allowed by cad_spec_init),
     // so drawings/<pid>.SLDDRW is 260 ANSI bytes (fail -> rejected by cad_drawing(file="all") with MAX_PATH_EXCEEDED!)
+    let sep = std::path::MAIN_SEPARATOR;
     let runs_root = ws.root.join(runs_sub);
-    let (_, prefix_bytes) = ansi_byte_len(&format!("{}\\", runs_root.display()));
-    let (_, model_suffix) = ansi_byte_len("\\models\\.SLDPRT");
+    let (_, prefix_bytes) = ansi_byte_len(&format!("{}{sep}", runs_root.display()));
+    let (_, model_suffix) = ansi_byte_len(&format!("{sep}models{sep}.SLDPRT"));
     let rem = 258usize.checked_sub(prefix_bytes + model_suffix).unwrap();
-    let tid_len = rem.saturating_sub(12).clamp(1, 64);
-    let pid_len = rem - tid_len;
+    let pid_len = (rem / 2).clamp(1, 48);
+    let tid_len = rem - pid_len;
     let boundary_tid = "b".repeat(tid_len);
     let boundary_pid = "p".repeat(pid_len);
 

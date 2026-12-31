@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,15 +168,17 @@ async fn kill_worker(slot: &mut Option<LiveWorker>) {
 
 async fn spawn_worker(config: &AppConfig, repo_root: &Path, timeout_secs: u64) -> Result<Option<LiveWorker>> {
     let py = config.resolved_python();
-    let mut child = Command::new(&py)
-        .args(["-u", "-m", "sw_kit.runner", "--worker"])
+    let mut cmd = Command::new(&py);
+    cmd.args(["-u", "-m", "sw_kit.runner", "--worker"])
         .current_dir(repo_root)
         .env("SWORKS_MCP_ROOT", repo_root).env("SW_CAD_ROOT", repo_root)
         .env("PYTHONPATH", repo_root)
         .env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .kill_on_drop(true).creation_flags(CREATE_NO_WINDOW)
-        .spawn().with_context(|| format!("Failed to spawn '{py}'"))?;
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().with_context(|| format!("Failed to spawn '{py}'"))?;
     let stdin = child.stdin.take().ok_or_else(|| anyhow!("Missing worker stdin"))?;
     let mut stdout = BufReader::new(child.stdout.take().ok_or_else(|| anyhow!("Missing worker stdout"))?);
     if let Some(mut err_pipe) = child.stderr.take() {
@@ -213,7 +216,9 @@ pub async fn spawn_with_timeout(program: &str, args: &[String], envs: &[(String,
     let mut cmd = Command::new(program);
     if let Some(dir) = cwd { cmd.current_dir(dir); }
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .kill_on_drop(true).creation_flags(CREATE_NO_WINDOW);
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     for (k, v) in envs { cmd.env(k, v); }
     let mut child = cmd.spawn().with_context(|| format!("Failed to spawn process '{program}'"))?;
     let mut out_p = child.stdout.take().ok_or_else(|| anyhow!("Failed to capture stdout"))?;
@@ -286,11 +291,17 @@ mod tests {
         let json_file = tmp.join("env.json");
         std::fs::write(&json_file, r#"{"ok":true,"command":"doctor","data":{"ready":true},"error":null,"warnings":[]}"#).unwrap();
 
+        #[cfg(windows)]
         let (_, stdout, _) = spawn_with_timeout("cmd.exe", &["/C".into(), "type".into(), json_file.display().to_string()], &[], None, 5).await.unwrap();
+        #[cfg(not(windows))]
+        let (_, stdout, _) = spawn_with_timeout("cat", &[json_file.display().to_string()], &[], None, 5).await.unwrap();
         let env = parse_runner_envelope(&stdout).unwrap();
         assert!(env.ok && env.command == "doctor");
 
+        #[cfg(windows)]
         let err = spawn_with_timeout("powershell.exe", &["-NoProfile".into(), "-Command".into(), "Start-Sleep -Seconds 10".into()], &[], None, 1).await.unwrap_err();
+        #[cfg(not(windows))]
+        let err = spawn_with_timeout("sleep", &["10".into()], &[], None, 1).await.unwrap_err();
         assert!(err.to_string().contains("timed out"));
         let _ = std::fs::remove_dir_all(&tmp);
     }

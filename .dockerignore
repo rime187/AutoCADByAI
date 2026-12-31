@@ -1,0 +1,30 @@
+# Rust & runtime build outputs
+target/
+runs/
+.cad/
+.scratch/
+inbox/
+
+# Version control & CI metadata
+.git/
+.github/
+
+# Python bytecode & virtual environments
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+**/*.py[cod]
+.pytest_cache/
+.venv/
+
+# Heavy documentation assets & local CAD temporary files
+docs/assets/
+~$*
+swxJRNL.*
+*.tmp.bmp
+*.dwg
+.DS_Store
+Thumbs.db
+*.user
