@@ -23,7 +23,7 @@ tracing-subscriber = { version = ">=0.3.18, <0.3.20", default-features = false, 
 uuid = { version = ">=1.10, <1.12", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",
