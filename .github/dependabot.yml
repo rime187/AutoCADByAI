@@ -4,6 +4,19 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # Preserve zero-MinGW standalone rustup x86_64-pc-windows-gnu builds
+      # (avoid raw-dylib crates requiring external GNU dlltool.exe + as.exe).
+      - dependency-name: "windows-sys"
+        versions: [">= 0.60.0"]
+      - dependency-name: "uuid"
+        versions: [">= 1.12.0"]
+      - dependency-name: "jsonschema"
+        versions: [">= 0.30.0"]
+      - dependency-name: "chrono"
+        versions: [">= 0.4.40"]
+      - dependency-name: "tokio"
+        versions: [">= 1.46.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
