@@ -89,7 +89,7 @@ def get_val(obj: Any, attr: str) -> Any:
     return val() if (not isinstance(val, _DISPATCH_TYPES) and callable(val)) else val
 def call_method(obj: Any, attr: str, *args: Any) -> Any: flag_methods(obj, attr); return getattr(obj, attr)(*args)
 def call_or_get(obj: Any, attr: str, *args: Any) -> Any: return get_val(obj, attr) if not args else call_method(obj, attr, *args)
-def norm_path(path: str | os.PathLike[str]) -> str: return os.path.normcase(os.path.abspath(str(path)))
+def norm_path(path: str | os.PathLike[str]) -> str: return os.path.normcase(os.path.realpath(os.path.abspath(str(path))))
 def same_document(expected_path: str, expected_title: str, actual_path: str, actual_title: str) -> bool:
     return ((not actual_path) and expected_title == actual_title) if not expected_path else (bool(actual_path) and norm_path(expected_path) == norm_path(actual_path))
 def is_doc_visible(doc: Any) -> bool:

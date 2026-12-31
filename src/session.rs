@@ -86,7 +86,10 @@ pub struct SwLockGuard { file_lock: Option<Win32FileLock>, in_process: OwnedMute
 impl SwLockGuard {
     pub async fn release(mut self) {
         if let Some(fl) = self.file_lock.take() {
+            #[cfg(windows)]
             let _ = tokio::task::spawn_blocking(move || drop(fl)).await;
+            #[cfg(not(windows))]
+            let _ = fl;
         }
         drop(self.in_process);
     }

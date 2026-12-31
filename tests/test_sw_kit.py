@@ -22,6 +22,21 @@ from sw_kit import DrawingBuilder, com_safe, compat, drawing, export, inspect, p
 from sw_kit.assembly import Xf  # noqa: E402
 
 
+def _make_test_config(tmp_dir: Path) -> Path:
+    """Return repo sworks.json when SolidWorks is installed, else write an isolated stub config for CI."""
+    if compat.discover_installations():
+        return REPO_ROOT / "sworks.json"
+    cfg_dir = tmp_dir / "_test_cfg"
+    stub_sw = cfg_dir / "stub_sw"
+    stub_sw.mkdir(parents=True, exist_ok=True)
+    (stub_sw / "SLDWORKS.exe").write_bytes(b"")
+    cfg = json.loads((REPO_ROOT / "sworks.json").read_text(encoding="utf-8"))
+    cfg["solidworks_dir"] = str(stub_sw)
+    cfg_path = cfg_dir / "sworks.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    return cfg_path
+
+
 def _validate_against_schema(doc: object, schema: dict, root_schema: dict, path: str = "$") -> list[str]:
     """Minimal Draft 2020-12 JSON Schema validator for self-contained Python unit testing."""
     errors: list[str] = []
@@ -492,6 +507,17 @@ class TestViewAndSessionLogic(unittest.TestCase):
         self.assertEqual(com_safe.call_or_get(obj, "GetProcessID"), 4242)
         self.assertEqual(com_safe.call_or_get(obj, "Add", 3, 4), 7)
 
+        # norm_path resolves Windows 8.3 short paths (e.g. RUNNER~1 / PROGRA~1) even when target file does not exist yet
+        import ctypes
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        if os.path.isdir(pf):
+            buf = ctypes.create_unicode_buffer(1024)
+            if ctypes.windll.kernel32.GetShortPathNameW(pf, buf, len(buf)) and buf.value:
+                self.assertEqual(
+                    com_safe.norm_path(Path(buf.value) / "nonexistent_83_probe.SLDPRT"),
+                    com_safe.norm_path(Path(pf).resolve() / "nonexistent_83_probe.SLDPRT"),
+                )
+
     def test_call_method_and_flag_methods_switch_none_propget_to_callable(self) -> None:
         class FakeOlerepr:
             def __init__(self) -> None:
@@ -750,9 +776,9 @@ class TestRunnerCliAndIsolation(unittest.TestCase):
         self.assertTrue(a5.shutdown)
 
     def test_runner_stdout_pure_ascii_and_redirect_isolation(self) -> None:
-        cfg_path = REPO_ROOT / "sworks.json"
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            cfg_path = _make_test_config(tmp_path)
             spec_file = tmp_path / "spec.json"
             spec_file.write_text(
                 json.dumps({"meta": {"task_id": "t1", "name": "测试任务", "units": "mm", "description": "d"}}),
@@ -802,27 +828,40 @@ class TestRunnerCliAndIsolation(unittest.TestCase):
             self.assertEqual(payload["data"]["task_id"], "t1")
 
     def test_doctor_pure_ascii_without_launching_sw(self) -> None:
-        cfg_path = REPO_ROOT / "sworks.json"
-        fake_out = io.StringIO()
-        fake_err = io.StringIO()
-        with contextlib.redirect_stdout(fake_out), contextlib.redirect_stderr(fake_err):
-            code = runner.main(["doctor", "--config", str(cfg_path)])
-        self.assertEqual(code, 0)
-        line = fake_out.getvalue().strip()
-        self.assertEqual(len(line.splitlines()), 1)
-        self.assertTrue(all(ord(ch) < 128 for ch in line))
-        payload = json.loads(line)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(payload["command"], "doctor")
-        self.assertIn("python", payload["data"])
-        self.assertIn("solidworks", payload["data"])
-        self.assertIn("macless_adapters", payload["data"])
-        self.assertFalse(payload["data"]["session"]["running"])
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = _make_test_config(Path(tmp))
+            fake_out = io.StringIO()
+            fake_err = io.StringIO()
+            with contextlib.redirect_stdout(fake_out), contextlib.redirect_stderr(fake_err):
+                code = runner.main(["doctor", "--config", str(cfg_path)])
+            self.assertEqual(code, 0)
+            line = fake_out.getvalue().strip()
+            self.assertEqual(len(line.splitlines()), 1)
+            self.assertTrue(all(ord(ch) < 128 for ch in line))
+            payload = json.loads(line)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["command"], "doctor")
+            self.assertIn("python", payload["data"])
+            self.assertIn("solidworks", payload["data"])
+            self.assertIn("macless_adapters", payload["data"])
+            self.assertFalse(payload["data"]["session"]["running"])
+
+            # Verify doctor also succeeds cleanly when zero SolidWorks installations exist on host (CI runner)
+            with mock.patch("sw_kit.compat.discover_installations", return_value=[]):
+                ci_cfg = _make_test_config(Path(tmp) / "ci_no_sw")
+                ci_out, ci_err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(ci_out), contextlib.redirect_stderr(ci_err):
+                    ci_code = runner.main(["doctor", "--config", str(ci_cfg)])
+                self.assertEqual(ci_code, 0)
+                ci_payload = json.loads(ci_out.getvalue().strip())
+                self.assertTrue(ci_payload["ok"])
+                self.assertEqual(ci_payload["data"]["installed_versions"], [])
+                self.assertFalse(ci_payload["data"]["session"]["running"])
 
     def test_worker_protocol_banner_lockstep_env_and_syntax_fail_fast(self) -> None:
-        cfg_path = REPO_ROOT / "sworks.json"
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            cfg_path = _make_test_config(tmp_path)
             spec_file = tmp_path / "spec.json"
             spec_file.write_text(
                 json.dumps({"meta": {"task_id": "w1", "name": "WorkerTest", "units": "mm", "description": "d"}}),
@@ -1611,9 +1650,9 @@ class TestDrawing2DEngineAndChecks(unittest.TestCase):
         self.assertTrue(args.dxf_scale_1to1)
 
         # Verify run-script --kind drawing injects DrawingBuilder & drawings_dir and tracks .SLDDRW outputs
-        cfg_path = REPO_ROOT / "sworks.json"
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
+            cfg_path = _make_test_config(tpath)
             spec_file = tpath / "spec.json"
             spec_file.write_text(
                 json.dumps({
@@ -1989,6 +2028,7 @@ class TestReleaseAuditHardening(unittest.TestCase):
 
                 # Case E: CLI runner dispatch with `--file all --spec <spec.json>`
                 calls.clear()
+                cfg_path = _make_test_config(Path(tmp))
                 spec_path = tdir / "spec.json"
                 spec_path.write_text(json.dumps(spec_no_drws), encoding="utf-8")
                 out_buf, err_buf = io.StringIO(), io.StringIO()
@@ -1999,7 +2039,7 @@ class TestReleaseAuditHardening(unittest.TestCase):
                     contextlib.redirect_stderr(err_buf),
                 ):
                     rc = runner.main([
-                        "drawing", "--config", str(REPO_ROOT / "sworks.json"),
+                        "drawing", "--config", str(cfg_path),
                         "--file", "all", "--task-dir", str(tdir), "--spec", str(spec_path), "--pack",
                     ])
                 self.assertEqual(rc, 0)
@@ -2497,8 +2537,8 @@ class TestReleaseAuditHardening(unittest.TestCase):
             self.assertTrue(session._prefs_clean(cdir))
 
     def test_unicode_chinese_paths_notes_and_worker_cli_pure_ascii_stdout(self) -> None:
-        cfg_path = REPO_ROOT / "sworks.json"
         with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = _make_test_config(Path(tmp))
             cn_dir = Path(tmp) / "中文任务_⌀20"
             cn_dir.mkdir(parents=True)
             spec_file = cn_dir / "spec.json"
