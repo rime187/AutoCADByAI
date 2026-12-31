@@ -1,6 +1,6 @@
 ---
 name: sw-assembly-verify
-description: Build 3D SolidWorks assemblies via sw_kit.assembly, verify geometry and interferences with cad_verify, inspect renders and interference PNGs, export AP214 STEP with StepCheck, and finalize cleanly.
+description: Build 3D SolidWorks assemblies via sw_kit.assembly, verify 3D geometry, interferences, and optional 2D drawings[] contracts with cad_verify, inspect renders and interference PNGs, export AP214 STEP with StepCheck (or .SLDDRW with DrawingCheck), and finalize cleanly.
 ---
 
 # SolidWorks Assembly, Verification, Render & Export (`sw-assembly-verify`)
@@ -47,6 +47,7 @@ Use when explicit SolidWorks mates are required:
 Run `cad_verify(task_id=...)` to enforce the **4th line of defense** and write `runs/<task_id>/checks/report.json` and `checks/report.md`:
 - **Part checks (`cad_verify`)**: `body_count`, `volume_mm3` within `tol_pct`, `bbox_mm` spans within `tol_mm`, and unordered 1-to-1 concave cylindrical `holes[]` match (center midpoint, axis, diameter). (Orphan sketches and feature errors are enforced pre-save by `PartBuilder.validate_before_save()` and reported by `cad_inspect`.)
 - **Assembly checks (`cad_verify`)**: `component_count` (unsuppressed top-level), zero `floating_components` (must be fixed or mated), `bbox_mm` spans within `tol_mm`, and `len(interferences) <= expected.max_interferences`.
+- **2D Drawing checks (`cad_verify`, when `spec.json` declares `drawings[]`)**: audits each `runs/<task_id>/drawings/<id>.SLDDRW` (`view_count >= min_views`, `dimension_count >= min_dimensions`, `require_bom`, `balloon_count >= min_balloons`) plus `DrawingCheck` across declared `formats` (`slddrw`, `pdf`, `dxf`, `dwg`, `png`), recording results under `report["drawing_results"]`.
 - **On interference failure**:
   1. Inspect `runs/<task_id>/checks/report.json` for colliding pairs (`name_a`, `name_b`) and `volume_mm3`.
   2. `cad_verify` automatically generates focused **interference-highlight PNGs** under `runs/<task_id>/images/interferences/` (listed in `interferences_manifest.json`). Read those PNGs visually with `read_file` to see exactly where the solids overlap.
@@ -63,13 +64,14 @@ Call `cad_render(file="<asm_or_part>.SLDASM", views=["iso", "front", "top", "rig
 Call `cad_export(file="<asm_or_part>.SLDASM", formats=["step"], verify_step=True)`:
 - Temporarily sets `swStepAP = 214`, `swStepExportFaceEdgeProps = True`, `swStepExportAppearances = True`, reveals hidden assembly components (without saving `.SLDASM`), exports to `runs/<task_id>/exports/`, and restores user SolidWorks preferences with readback verification.
 - `StepCheck` (`verify_step=True`) inspects the exported `.step` file (`ISO-10303-21` header, `MANIFOLD_SOLID_BREP > 0`, decoded `\X2\...\X0\` `PRODUCT` names matching root stem and every assembly component `stem` / `stem_config`).
-- Optional `"stl"` can be passed in `formats` (e.g., `["step", "stl"]`). 2D drawings (`.SLDDRW`, DXF, PDF) are excluded from v1.
+- Optional `"stl"` can be passed in `formats` (e.g., `["step", "stl"]`, exporting assemblies as a single combined `.stl`).
+- For **2D engineering drawings** (`.SLDDRW`, vector `.PDF`, `1:1 .DXF`/`.DWG`, `_drw.png` preview, GB BOM + `AutoBalloon5`, and `pack=true` multi-page assembly drawing packs), use `cad_drawing` (see the `sw-drawing-2d` skill), or call `cad_export(file="<stem>.SLDDRW", formats=["pdf", "dxf", "dwg", "png"])` to re-export an existing `.SLDDRW` sheet with `DrawingCheck` verification.
 
 ## 5. Finalization & Clean Shutdown (`cad_finalize` + `cad_session`)
 
 1. Call `cad_finalize(task_id=...)` at task completion:
    - Deletes `runs/<task_id>/.scratch/` completely.
    - Closes open task documents in the dedicated SolidWorks instance and releases its working directory lock.
-   - Restores any remaining user SolidWorks preferences.
-   - Writes `runs/<task_id>/manifest.json` and clears active task state.
+   - Restores any remaining user SolidWorks preferences (including STEP, `1:1` DXF, and print-capture PNG preferences).
+   - Writes `runs/<task_id>/manifest.json` (indexing `models`, `drawings`, `exports`, `checks`, and `images`) and clears active task state.
 2. Call `cad_session(action="shutdown")` when ending work so the dedicated SolidWorks 2021–2026 instance (`PID + start_time` verified) exits cleanly without touching any user SolidWorks window.

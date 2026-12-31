@@ -129,9 +129,9 @@
   - Activate the target document (`ActivateDoc3`) and verify `doc.GetPathName()` before exporting.
   - `CloseDoc` may require trying title, file stem, and full filename if `GetOpenDocumentByName(path)` remains non-None.
 
-### 4.2 Standard View Names (`render.py`)
-- SolidWorks 2023 on this host (even with Chinese UI settings) returns English names from `GetModelViewNames()`: `*Front`, `*Back`, `*Left`, `*Right`, `*Top`, `*Bottom`, `*Isometric`.
-- Never hardcode `*前视` or assume registry UI language matches API view names. Query `doc.GetModelViewNames()` and resolve each view key against both English and localized candidates (`["*Front", "*前视"]`, `["*Isometric", "*等轴测"]`, etc.), failing loudly if neither exists.
+### 4.2 Standard Views (`render.py`)
+- Primary language-independent path across SolidWorks 2021–2026: call `doc.ShowNamedView2("", view_id)` using `swStandardViews_e` (`*Front = 1`, `*Back = 2`, `*Left = 3`, `*Right = 4`, `*Top = 5`, `*Bottom = 6`, `*Isometric = 7`).
+- Fallback path: SolidWorks 2023 on Chinese-UI Windows hosts still returns English names from `GetModelViewNames()` (`*Front`, `*Back`, `*Left`, `*Right`, `*Top`, `*Bottom`, `*Isometric`), whereas some localized configurations expose localized view names. Never hardcode `*前视` alone — query `doc.GetModelViewNames()` and resolve each view key against both English and localized candidates (`["*Front", "*前视"]`, `["*Isometric", "*等轴测"]`, etc.), failing loudly if neither succeeds.
 
 ### 4.3 AP214 STEP Export & `StepCheck` (`export.py`)
 - **AP214 color/appearance export**:
@@ -151,7 +151,7 @@
 - **Detached launch (no pipe inheritance)**: Launch `SLDWORKS.exe` detached (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, `stdin/stdout/stderr = DEVNULL`, `close_fds=True`, equivalent to C# `UseShellExecute = true`) so SolidWorks outliving short-lived CLI/Python runners does not hold stdout/stderr pipes open.
 
 ### 5.2 User Preferences, Directory Locks & Memory Recycling
-- **Explicit Python path**: Never rely on `PATH` or `%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe` stub (returns exit code 49/9009 in non-interactive shells). Always configure explicit Python path in `sworks.json`.
+- **Python discovery & `WindowsApps` stub filtering**: Never invoke the `%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe` Microsoft Store stub (returns exit code 49/9009 in non-interactive shells). With `"python": "auto"` in `sworks.json` (default), `src/config.rs` discovers a real 64-bit Python 3.x interpreter via `HKCU`/`HKLM` `PythonCore` registry keys and standard install locations while explicitly filtering out `Microsoft\WindowsApps\`; you may also pin an explicit Python executable path in `sworks.json`.
 - **User preference backup/restore**: Suppress dimension input popups (`swInputDimValOnCreate`, `.cad/sw_pref_orig.txt`), view/sketch animations (`.cad/sw_anim_prefs_orig.json`), STEP AP214 settings (`.cad/sw_export_prefs_orig.json`), `1:1` DXF output settings (`.cad/sw_dxf_prefs_orig.json`), and drawing print-capture PNG settings (`.cad/sw_img_prefs_orig.json`) during automation; restore + readback-verify + **delete** all backup files on finalize/shutdown.
 - **Working directory lock release (`ReleaseDir`)**: SolidWorks locks the current working directory of opened/saved files against deletion/renaming. Call `sw_app.SetCurrentWorkingDirectory(tempfile.gettempdir())` before deleting run/scratch directories or disconnecting.
 - **Memory recycle threshold**: Long sessions grow private memory until `0x800706BA` RPC crash; recycle dedicated SolidWorks proactively above configured threshold (`sw_memory_recycle_gb = 3.5` in `sworks.json`).
@@ -175,7 +175,7 @@ Because SolidWorks COM feature methods return `null` or no-op silently on invali
 ## 7. 2D Engineering Drawings, BOM/Balloons & 1:1 DXF/PDF Export (`sw_kit/drawing.py`, `export.py`, `inspect.py`)
 
 ### 7.1 `DocumentVisible(True)` Mandatory for `DrawingDoc`
-- **CRITICAL**: Never call `DocumentVisible(False, swDocDRAWING)` when creating, inspecting, or exporting `.SLDDRW` documents. Under `DocumentVisible(False)`, SolidWorks fails to evaluate `IView::GetOutline()` sheet bounding boxes reliably, skips `AutoBalloon5` magnetic leader layout, and produces blank or stale `SaveBMP` / DXF / PDF projections.
+- **CRITICAL**: Never call `DocumentVisible(False, swDocDRAWING)` when creating, inspecting, or exporting `.SLDDRW` documents. Under `DocumentVisible(False)`, SolidWorks fails to evaluate `IView::GetOutline()` sheet bounding boxes reliably, skips `AutoBalloon5` magnetic leader layout, and produces blank or stale `SaveAs3` print-capture PNG / `SaveBMP` / DXF / PDF projections.
 - Keep `visible=True` throughout `DrawingDoc` creation, inspection, and export, using `fast_ui` / disabled view animation preferences to suppress unnecessary viewport redraw overhead.
 
 ### 7.2 Sheet Templates, `SetupSheet5` & First-Angle vs Third-Angle Projection

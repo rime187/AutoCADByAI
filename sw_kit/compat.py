@@ -32,12 +32,16 @@ TLB_ENUM_BINDINGS: dict[str, tuple[str, int]] = {
     "swStepExportFaceEdgeProps": ("SW_PREF_TOGGLE_STEP_EXPORT_FACE_EDGE_PROPS", 397),
     "swStepExportAppearances": ("SW_PREF_TOGGLE_STEP_EXPORT_APPEARANCES", 787),
     "swAutoNormalToSketchMode": ("SW_PREF_TOGGLE_AUTO_NORMAL_TO_SKETCH", 477),
+    "swAlwaysUseDefaultTemplates": ("SW_PREF_TOGGLE_ALWAYS_USE_DEFAULT_TEMPLATES", 111),
+    "swMultiCAD_Enable3DInterconnect": ("SW_PREF_TOGGLE_ENABLE_3D_INTERCONNECT", 691),
     "swUnitsLinear": ("SW_PREF_INT_UNITS_LINEAR", 47),
     "swStepAP": ("SW_PREF_INT_STEP_AP", 75),
     "swMateAnimationSpeed": ("SW_PREF_DBL_MATE_ANIM_SPEED", 37),
     "swViewAnimationSpeed": ("SW_PREF_DBL_VIEW_ANIM_SPEED", 38),
     "swViewTransitionHideShowComponent": ("SW_PREF_DBL_VIEW_TRANS_HIDE_SHOW", 87),
     "swViewTransitionIsolate": ("SW_PREF_DBL_VIEW_TRANS_ISOLATE", 88),
+    "swFileLocationsDocumentTemplates": ("SW_PREF_STR_DOC_TEMPLATES", 6),
+    "swFileLocationsSheetFormat": ("SW_PREF_STR_SHEET_FORMATS", 7),
     "swDefaultTemplatePart": ("SW_PREF_STR_DEFAULT_TEMPLATE_PART", 8),
     "swDefaultTemplateAssembly": ("SW_PREF_STR_DEFAULT_TEMPLATE_ASSEMBLY", 9),
     "swDefaultTemplateDrawing": ("SW_PREF_STR_DEFAULT_TEMPLATE_DRAWING", 10),
@@ -368,20 +372,32 @@ def _sw_year_and_dirs(sw_app: Any, year: int | None = None, sw_dir: str | Path |
     yrs = ([year] if year else []) + [y for y in reversed(SUPPORTED_YEARS) if y != year]
     tpl_roots: list[Path] = []
     lang_roots: list[Path] = []
+    if sw_app is not None:
+        with suppress(Exception):
+            raw_tpl = str(com_safe.call_method(sw_app, "GetUserPreferenceStringValue", com_safe.SW_PREF_STR_DOC_TEMPLATES) or "")
+            for part_dir in raw_tpl.split(";"):
+                if (s := part_dir.strip()): tpl_roots.append(Path(s))
+    if sw_dir:
+        sw_p = Path(sw_dir)
+        tpl_roots.extend((sw_p / "templates", sw_p / "data" / "templates"))
+        lang_roots.append(sw_p / "lang")
     for pd_sub in ("SOLIDWORKS", "SolidWorks"):
         for yr in yrs:
             base = prog_data / pd_sub / f"SOLIDWORKS {yr}"
             tpl_roots.append(base / "templates")
             lang_roots.append(base / "lang")
-    if sw_dir:
-        lang_roots.append(Path(sw_dir) / "lang")
     if sw_app is not None:
         with suppress(Exception):
             exe = Path(str(com_safe.get_val(sw_app, "GetExecutablePath")))
-            lang_roots.append((exe.parent if exe.suffix.lower() == ".exe" else exe) / "lang")
-    for inst in discover_installations():
-        if inst.get("dir"):
-            lang_roots.append(Path(inst["dir"]) / "lang")
+            exe_dir = exe.parent if exe.suffix.lower() == ".exe" else exe
+            tpl_roots.extend((exe_dir / "templates", exe_dir / "data" / "templates"))
+            lang_roots.append(exe_dir / "lang")
+    if not sw_dir:
+        for inst in discover_installations():
+            if inst.get("dir"):
+                ip = Path(inst["dir"])
+                tpl_roots.extend((ip / "templates", ip / "data" / "templates"))
+                lang_roots.append(ip / "lang")
 
     def _dedup(paths: list[Path]) -> list[Path]:
         seen: set[str] = set()
@@ -418,8 +434,11 @@ def resolve_default_template(sw_app: Any, kind: str, year: int | None = None, sw
     if (rt := reg_tpls.get(reg_key)) and os.path.isfile(rt):
         return rt
     for root in (*tpl_roots, *lang_roots):
-        hits = sorted(root.rglob(f"*{ext}"))
-        if hits: return str(hits[0])
+        hits = sorted(
+            root.rglob(f"*{ext}"),
+            key=lambda p: ("port" in p.stem.lower() or (ext == ".drwdot" and p.stem.lower().endswith("p")), p.name.lower()),
+        )
+        if hits: return str(hits[0].resolve())
     if pref_tpl:
         return pref_tpl
     raise RuntimeError(f"Could not locate a valid SolidWorks {kind} template (*{ext}) for SW {year or '2021-2026'}")
@@ -470,26 +489,45 @@ def resolve_drawing_template_and_format(
     if not drwdot:
         drwdot = resolve_default_template(sw_app, "drawing", year=year, sw_dir=sw_dir)
 
+    from . import com_safe
     std_cands = {
-        "gb": (f"{sz_low} - gb.slddrt", f"gb_{sz_low}.slddrt", f"{sz_low} - iso.slddrt", f"{sz_low} - din.slddrt", f"{sz_low} - landscape.slddrt"),
-        "iso": (f"{sz_low} - iso.slddrt", f"{sz_low} - din.slddrt", f"{sz_low} - gb.slddrt", f"{sz_low} - landscape.slddrt"),
-        "ansi": (f"{sz_low} - ansi.slddrt", f"{sz_low} - landscape.slddrt", f"{sz_low} - iso.slddrt", f"{sz_low} - din.slddrt"),
-    }.get(std, (f"{sz_low} - gb.slddrt", f"{sz_low} - iso.slddrt", f"{sz_low} - landscape.slddrt"))
+        "gb": (
+            f"{sz_low} - gb.slddrt", f"gb_{sz_low}.slddrt", f"{sz_low} - iso.slddrt",
+            f"{sz_low} - din.slddrt", f"{sz_low} - landscape.slddrt", f"{sz_low} - ansi.slddrt",
+            f"{sz_low} - bsi.slddrt", f"{sz_low} - jis.slddrt",
+        ),
+        "iso": (
+            f"{sz_low} - iso.slddrt", f"{sz_low} - din.slddrt", f"{sz_low} - bsi.slddrt",
+            f"{sz_low} - gb.slddrt", f"{sz_low} - landscape.slddrt", f"{sz_low} - ansi.slddrt",
+            f"{sz_low} - jis.slddrt",
+        ),
+        "ansi": (
+            f"{sz_low} - ansi.slddrt", f"{sz_low} - landscape.slddrt", f"{sz_low} - iso.slddrt",
+            f"{sz_low} - din.slddrt", f"{sz_low} - bsi.slddrt", f"{sz_low} - gb.slddrt",
+            f"{sz_low} - jis.slddrt",
+        ),
+    }.get(std, (f"{sz_low} - gb.slddrt", f"{sz_low} - iso.slddrt", f"{sz_low} - landscape.slddrt", f"{sz_low} - ansi.slddrt"))
 
-    lang_dirs = _iter_lang_dirs(lang_roots, prefer_zh=(std == "gb"))
+    sf_dirs: list[Path] = []
+    if sw_app is not None:
+        with suppress(Exception):
+            raw_sf = str(com_safe.call_method(sw_app, "GetUserPreferenceStringValue", com_safe.SW_PREF_STR_SHEET_FORMATS) or "")
+            for part_dir in raw_sf.split(";"):
+                if (s := part_dir.strip()) and (p := Path(s)).is_dir(): sf_dirs.append(p)
+    for ldir in _iter_lang_dirs(lang_roots, prefer_zh=(std == "gb")):
+        if (sfd := ldir / "sheetformat").is_dir(): sf_dirs.append(sfd)
+
     slddrt: str | None = None
     for cand_name in std_cands:
-        for ldir in lang_dirs:
-            sf = ldir / "sheetformat" / cand_name
+        for sf_dir in sf_dirs:
+            sf = sf_dir / cand_name
             if sf.is_file():
                 slddrt = str(sf.resolve()); break
         if slddrt: break
     if not slddrt:
-        for ldir in lang_dirs:
-            sf_dir = ldir / "sheetformat"
-            if sf_dir.is_dir():
-                hits = [p for p in sorted(sf_dir.glob(f"{sz_low}*.slddrt")) if "port" not in p.stem.lower() and not p.stem.lower().startswith(f"{sz_low}p")]
-                if hits: slddrt = str(hits[0].resolve()); break
+        for sf_dir in sf_dirs:
+            hits = [p for p in sorted(sf_dir.glob(f"{sz_low}*.slddrt")) if "port" not in p.stem.lower() and not p.stem.lower().startswith(f"{sz_low}p")]
+            if hits: slddrt = str(hits[0].resolve()); break
     return drwdot, slddrt
 
 
@@ -499,13 +537,13 @@ def resolve_bom_template(
     year: int | None = None,
     sw_dir: str | Path | None = None,
 ) -> str:
-    """Resolve a SolidWorks .sldbomtbt BOM table template (preferring gb-bom-material.sldbomtbt for GB)."""
+    """Resolve a SolidWorks .sldbomtbt BOM table template (preferring gb-bom-material.sldbomtbt for GB, falling back to English bom-standard.sldbomtbt)."""
     from . import com_safe
     std = str(standard or "gb").strip().lower()
     cand_names = (
-        ("gb-bom-material.sldbomtbt", "bom-standard.sldbomtbt", "bom-material.sldbomtbt")
+        ("gb-bom-material.sldbomtbt", "bom-standard.sldbomtbt", "bom-material.sldbomtbt", "bom-all.sldbomtbt")
         if std == "gb"
-        else ("bom-standard.sldbomtbt", "bom-material.sldbomtbt", "gb-bom-material.sldbomtbt")
+        else ("bom-standard.sldbomtbt", "bom-material.sldbomtbt", "bom-all.sldbomtbt", "gb-bom-material.sldbomtbt")
     )
     search_dirs: list[Path] = []
     if sw_app is not None:
@@ -513,8 +551,9 @@ def resolve_bom_template(
             raw = str(com_safe.call_method(sw_app, "GetUserPreferenceStringValue", com_safe.SW_PREF_STR_BOM_TEMPLATES) or "")
             for part_dir in raw.split(";"):
                 if (s := part_dir.strip()) and (p := Path(s)).is_dir(): search_dirs.append(p)
-    _, _, lang_roots = _sw_year_and_dirs(sw_app, year=year, sw_dir=sw_dir)
+    _, tpl_roots, lang_roots = _sw_year_and_dirs(sw_app, year=year, sw_dir=sw_dir)
     search_dirs.extend(_iter_lang_dirs(lang_roots, prefer_zh=(std == "gb")))
+    search_dirs.extend(tpl_roots)
     for cname in cand_names:
         for sdir in search_dirs:
             cand = sdir / cname

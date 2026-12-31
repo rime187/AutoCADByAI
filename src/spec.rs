@@ -6,6 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use jsonschema::Validator;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -135,7 +136,7 @@ impl SpecManager {
         } else {
             include_str!("../spec.schema.json").to_string()
         };
-        let val: Value = serde_json::from_str(&raw).map_err(gate_map("Failed to parse spec.schema.json"))?;
+        let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(gate_map("Failed to parse spec.schema.json"))?;
         let compiled = jsonschema::draft202012::new(&val).map_err(gate_map("Failed to compile spec.schema.json"))?;
         *self.validator.write().map_err(|_| SpecGateError::blocked("Schema lock poisoned", vec![]))? = Some(compiled);
         Ok(())
@@ -144,7 +145,10 @@ impl SpecManager {
     fn validate_value(&self, value: &Value) -> Result<(), SpecGateError> {
         self.ensure_validator()?;
         let guard = self.validator.read().map_err(|_| SpecGateError::blocked("Schema lock poisoned", vec![]))?;
-        let errors: Vec<String> = guard.as_ref().unwrap().iter_errors(value).take(16).map(|e| format!("{}: {e}", e.instance_path)).collect();
+        let Some(validator) = guard.as_ref() else {
+            return Err(SpecGateError::blocked("Schema validator unavailable", vec![]));
+        };
+        let errors: Vec<String> = validator.iter_errors(value).take(16).map(|e| format!("{}: {e}", e.instance_path)).collect();
         if !errors.is_empty() {
             return Err(SpecGateError::blocked("spec.json failed JSON Schema Draft 2020-12 validation", errors));
         }
@@ -170,13 +174,21 @@ impl SpecManager {
 
     pub fn task_dir(&self, task_id: &str) -> PathBuf { runs_root(&self.repo_root, &self.config).join(task_id) }
 
+    pub fn active_existing_task_id(&self, explicit: Option<&str>) -> Option<String> {
+        if let Some(tid) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.resolve_task_id(Some(tid)).ok();
+        }
+        self.resolve_task_id(None).ok().filter(|tid| self.task_dir(tid).is_dir())
+    }
+
     pub fn parse_spec_input(&self, raw: &Value) -> Result<SpecInput> {
         match raw {
             Value::Object(_) => Ok(SpecInput::Json(raw.clone())),
             Value::String(s) => {
-                let t = s.trim();
+                let no_bom = s.trim_start_matches('\u{feff}');
+                let t = no_bom.trim();
                 if t.starts_with('{') { return Ok(SpecInput::Json(serde_json::from_str(t).context("Invalid inline JSON spec")?)); }
-                validate_path_no_traversal(t)?;
+                validate_path_no_traversal(no_bom)?;
                 let p = PathBuf::from(t);
                 let resolved = if p.is_absolute() { p } else {
                     let rc = self.repo_root.join(&p);
@@ -193,7 +205,7 @@ impl SpecManager {
             SpecInput::Json(v) => v,
             SpecInput::FilePath(path) => {
                 let raw = std::fs::read_to_string(&path).map_err(gate_map(format!("Failed to read spec {}", path.display())))?;
-                serde_json::from_str(&raw).map_err(gate_map(format!("Failed to parse spec {}", path.display())))?
+                serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(gate_map(format!("Failed to parse spec {}", path.display())))?
             }
         };
         self.validate_value(&value)?;
@@ -250,7 +262,7 @@ impl SpecManager {
             }
         }
         let raw = std::fs::read_to_string(&spec_path).map_err(gate_map("Failed to read spec.json"))?;
-        let val: Value = serde_json::from_str(&raw).map_err(gate_map("Invalid JSON in spec.json"))?;
+        let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(gate_map("Invalid JSON in spec.json"))?;
         self.validate_value(&val)?;
         let spec_doc: SpecDoc = serde_json::from_value(val).map_err(gate_map("Failed to parse spec structure"))?;
         if spec_doc.meta.task_id != task_id {
@@ -296,7 +308,25 @@ impl SpecManager {
     }
 }
 
+fn ensure_unique_ids(ids: &[String], label: &str) -> Result<(), SpecGateError> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in ids {
+        let key = id.to_ascii_lowercase();
+        if !seen.insert(key) {
+            return Err(SpecGateError::blocked(
+                format!("Duplicate {label} '{id}' in spec.json (case-insensitive on Windows)"),
+                vec![],
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_drawing_targets(spec_doc: &SpecDoc, part_ids: &[String], assembly_ids: &[String]) -> Result<(), SpecGateError> {
+    ensure_unique_ids(part_ids, "part.id")?;
+    ensure_unique_ids(assembly_ids, "assembly.id")?;
+    let drawing_ids: Vec<String> = spec_doc.drawings.iter().map(|d| d.id.clone()).collect();
+    ensure_unique_ids(&drawing_ids, "drawing.id")?;
     for d in &spec_doc.drawings {
         validate_safe_id(&d.target_id, "drawing.target_id").map_err(gate_map("Invalid drawing.target_id"))?;
         match d.target_kind.as_str() {
@@ -326,7 +356,7 @@ fn validate_drawing_targets(spec_doc: &SpecDoc, part_ids: &[String], assembly_id
 
 fn read_active_task_file(repo_root: &Path) -> Option<String> {
     let s = std::fs::read_to_string(cad_state_dir(repo_root).join("active_task.txt")).ok()?;
-    let t = s.trim();
+    let t = s.trim_start_matches('\u{feff}').trim();
     (!t.is_empty()).then(|| t.to_string())
 }
 
@@ -334,8 +364,15 @@ pub fn atomic_write_string(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
     let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, content.as_bytes())?;
-    if path.exists() { std::fs::remove_file(path)?; }
-    std::fs::rename(&tmp, path)?;
+    if std::fs::rename(&tmp, path).is_err() {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    }
     Ok(())
 }
 

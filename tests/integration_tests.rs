@@ -181,6 +181,21 @@ fn schema_accepts_demo_and_rejects_broken_variants() {
     let mut bad_drw_extra = valid_with_drawings.clone();
     bad_drw_extra["drawings"][0]["unexpected"] = json!(true);
 
+    let mut reserved_task_id = demo.clone();
+    reserved_task_id["meta"]["task_id"] = json!("CON");
+
+    let mut reserved_part_id = demo.clone();
+    reserved_part_id["parts"][0]["id"] = json!("nul");
+
+    let mut reserved_drw_id = valid_with_drawings.clone();
+    reserved_drw_id["drawings"][0]["id"] = json!("COM1");
+
+    let mut empty_drw_fmts = valid_with_drawings.clone();
+    empty_drw_fmts["drawings"][0]["formats"] = json!([]);
+
+    let mut dup_drw_fmts = valid_with_drawings.clone();
+    dup_drw_fmts["drawings"][0]["formats"] = json!(["pdf", "pdf"]);
+
     let broken_cases = [
         ("missing_meta", missing_meta),
         ("wrong_units", wrong_units),
@@ -190,6 +205,11 @@ fn schema_accepts_demo_and_rejects_broken_variants() {
         ("bad_drawing_min_views_zero", bad_drw_views),
         ("bad_drawing_format", bad_drw_fmt),
         ("bad_drawing_extra_property", bad_drw_extra),
+        ("reserved_windows_task_id_con", reserved_task_id),
+        ("reserved_windows_part_id_nul", reserved_part_id),
+        ("reserved_windows_drawing_id_com1", reserved_drw_id),
+        ("empty_drawing_formats", empty_drw_fmts),
+        ("duplicate_drawing_formats", dup_drw_fmts),
     ];
 
     for (label, invalid) in broken_cases {
@@ -1035,7 +1055,9 @@ fn concurrent_http_mcp_and_cli_serialize_via_sw_lock() {
         .filter(|s| !s.is_empty())
         .collect();
     assert_eq!(lines.len(), 14, "Expected 14 trace lines, got {lines:?}");
-    for pair in lines.chunks_exact(2) {
+    let (pairs, rem) = lines.as_chunks::<2>();
+    assert!(rem.is_empty(), "Expected even number of trace lines, got {lines:?}");
+    for pair in pairs {
         let enter: Vec<&str> = pair[0].split_whitespace().collect();
         let exit: Vec<&str> = pair[1].split_whitespace().collect();
         assert_eq!(enter[0], "ENTER");
@@ -1806,4 +1828,328 @@ fn cad_drawing_spec_linked_verify_export_and_invalid_params() {
     std::fs::write(task_dir.join("drawings/fail_check.SLDDRW"), "bad").unwrap();
     let (err, fail_exp) = call(12, "cad_export", json!({"file": "runs/drw_task/drawings/fail_check.SLDDRW"}));
     assert!(err && fail_exp["code"] == "DRAWING_CHECK_FAILED", "{fail_exp}");
+}
+
+fn assert_strict_mcp_schema_node(node: &Value, path: &str) {
+    let Some(obj) = node.as_object() else { return; };
+    assert!(
+        !obj.contains_key("oneOf"),
+        "Strict MCP client compatibility violation: 'oneOf' found at {path}"
+    );
+    assert!(
+        !obj.contains_key("const"),
+        "Strict MCP client compatibility violation: 'const' found at {path}"
+    );
+    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+        if ty == "array" {
+            assert!(obj.contains_key("items"), "Missing 'items' on array schema at {path}");
+        }
+        if ty == "object" {
+            assert!(obj.contains_key("properties"), "Missing 'properties' on object schema at {path}");
+        }
+    }
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        for (k, v) in props {
+            assert_strict_mcp_schema_node(v, &format!("{path}.properties.{k}"));
+        }
+    }
+    if let Some(items) = obj.get("items") {
+        assert_strict_mcp_schema_node(items, &format!("{path}.items"));
+    }
+    if let Some(add_props) = obj.get("additionalProperties").filter(|v| v.is_object()) {
+        assert_strict_mcp_schema_node(add_props, &format!("{path}.additionalProperties"));
+    }
+    if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
+        for (idx, branch) in any_of.iter().enumerate() {
+            assert_strict_mcp_schema_node(branch, &format!("{path}.anyOf[{idx}]"));
+        }
+    }
+}
+
+#[test]
+fn mcp_protocol_versions_strict_tool_schemas_null_args_and_batches() {
+    let ws = TempWorkspace::new_with_stub_runner("sw_cad_it_mcp_strict", "runs");
+    let (_, demo_spec, _) = load_schema_and_demo();
+    let addr = free_loopback_port();
+    let addr_str = addr.to_string();
+
+    let child = Command::new(bin_path())
+        .args(["--http", &addr_str])
+        .env("SW_CAD_ROOT", &ws.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sworks-mcp --http");
+    let _guard = ChildGuard(child);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+            if http_request(addr, "GET", "/health", None).0 == 200 {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 1. Protocol version negotiation across 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25, and future unknown
+    for (req_ver, exp_ver) in [
+        ("2024-11-05", "2024-11-05"),
+        ("2025-03-26", "2025-03-26"),
+        ("2025-06-18", "2025-06-18"),
+        ("2025-11-25", "2025-11-25"),
+        ("2099-01-01", "2025-03-26"),
+    ] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": req_ver }
+        });
+        let (st, body) = http_request(addr, "POST", "/mcp", Some(&req.to_string()));
+        assert_eq!(st, 200);
+        let resp: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(resp["result"]["protocolVersion"], exp_ver, "req_ver={req_ver}");
+    }
+
+    // 2. Strict schema audit across all 10 tools
+    let (_, list_body) = http_request(
+        addr,
+        "POST",
+        "/mcp",
+        Some(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": null}).to_string()),
+    );
+    let list_resp: Value = serde_json::from_str(&list_body).unwrap();
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+
+    for t in tools {
+        let name = t["name"].as_str().unwrap();
+        let schema = &t["inputSchema"];
+        assert_strict_mcp_schema_node(schema, name);
+        let compiled = jsonschema::draft202012::new(schema)
+            .unwrap_or_else(|e| panic!("Tool '{name}' inputSchema failed Draft 2020-12 compilation: {e}"));
+
+        if name == "cad_spec_init" {
+            assert!(compiled.is_valid(&json!({ "spec": demo_spec })));
+            assert!(compiled.is_valid(&json!({ "spec": "tests/demo_spec.json" })));
+            assert!(!compiled.is_valid(&json!({ "spec": "" })));
+        }
+        if name == "cad_drawing" {
+            assert!(compiled.is_valid(&json!({
+                "file": "bracket.SLDPRT",
+                "views": ["auto"],
+                "sections": [{ "parent_view": "main", "orientation": "horizontal", "offset_mm": 0.0, "label": "A" }],
+                "details": [{ "parent_view": "main", "center_uv_mm": [5.0, 10.0], "radius_mm": 12.0, "scale_factor": 2.0, "label": "B" }],
+                "formats": ["slddrw", "pdf", "dxf", "png"],
+                "title_block": { "title": "Bracket", "drawing_no": "BRK-001", "material": "6061-T6" },
+                "notes": ["1. Deburr all sharp edges."]
+            })));
+        }
+    }
+
+    // 3. tools/call with "arguments": null succeeds on zero-required-arg tools (e.g. cad_doctor)
+    let null_args_req = format!(
+        "\u{feff}{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "cad_doctor", "arguments": null }
+        })
+    );
+    let (st, body) = http_request(addr, "POST", "/mcp", Some(&null_args_req));
+    assert_eq!(st, 200);
+    let doc_resp: Value = serde_json::from_str(&body).unwrap();
+    assert!(doc_resp.get("error").is_none(), "Null arguments caused JSON-RPC error: {doc_resp}");
+    assert_eq!(doc_resp["result"]["isError"], false, "cad_doctor failed: {doc_resp}");
+
+    // 4. JSON-RPC 2.0 batch requests & notification-only batch
+    let batch_req = json!([
+        { "jsonrpc": "2.0", "id": 10, "method": "ping" },
+        { "jsonrpc": "2.0", "method": "notifications/initialized" },
+        { "jsonrpc": "2.0", "id": 11, "method": "resources/list" }
+    ]);
+    let (st, body) = http_request(addr, "POST", "/mcp", Some(&batch_req.to_string()));
+    assert_eq!(st, 200);
+    let batch_resp: Value = serde_json::from_str(&body).unwrap();
+    let arr = batch_resp.as_array().expect("Expected JSON array batch response");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], 10);
+    assert_eq!(arr[1]["id"], 11);
+    assert_eq!(arr[1]["result"]["resources"], json!([]));
+
+    let notif_batch = json!([
+        { "jsonrpc": "2.0", "method": "notifications/initialized" },
+        { "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 99 } }
+    ]);
+    let (st, body) = http_request(addr, "POST", "/mcp", Some(&notif_batch.to_string()));
+    assert_eq!(st, 202);
+    assert!(body.is_empty());
+}
+
+#[test]
+fn stale_active_task_deleted_task_dir_file_all_and_reserved_windows_paths() {
+    let runs_sub = "runs_测试装配体_测试装配体_测试装配体_abc";
+    let ws = TempWorkspace::new_with_stub_runner("sw_cad_it_dual_edge", runs_sub);
+    let ext_dir = std::env::temp_dir().join(format!("sw_cad_ext_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&ext_dir).unwrap();
+
+    let addr = free_loopback_port();
+    let addr_str = addr.to_string();
+    let child = Command::new(bin_path())
+        .args(["--http", &addr_str])
+        .env("SW_CAD_ROOT", &ws.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sworks-mcp --http");
+    let _guard = ChildGuard(child);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+            if http_request(addr, "GET", "/health", None).0 == 200 {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let call = |id: u64, tool: &str, args: Value| -> (bool, Value) {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": args }
+        });
+        let (st, body) = http_request(addr, "POST", "/mcp", Some(&req.to_string()));
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        let err = j["result"]["isError"].as_bool().unwrap();
+        let payload: Value =
+            serde_json::from_str(j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        (err, payload)
+    };
+
+    // 1. Initialize "old_task" so .cad/active_task.txt points to "old_task"
+    let (err, init_old) = call(1, "cad_spec_init", json!({ "spec": minimal_demo_spec("old_task", "bracket") }));
+    assert!(!err && init_old["ok"] == true, "{init_old}");
+    let old_task_dir = ws.root.join(runs_sub).join("old_task");
+    assert!(old_task_dir.join("spec.json").is_file());
+
+    // 2. External STEP files (both workspace-relative inbox/part.step and completely outside workspace)
+    //    MUST run in Standalone Spec-Free Mode even while "old_task" is active!
+    std::fs::create_dir_all(ws.root.join("inbox")).unwrap();
+    std::fs::write(ws.root.join("inbox/part.step"), "ISO-10303-21;").unwrap();
+    let vendor_step = ext_dir.join("vendor.step");
+    std::fs::write(&vendor_step, "ISO-10303-21;").unwrap();
+
+    let (err, inbox_drw) = call(2, "cad_drawing", json!({ "file": "inbox/part.step" }));
+    assert!(!err && inbox_drw["ok"] == true, "{inbox_drw}");
+    assert!(inbox_drw["task_id"].is_null(), "Expected standalone null task_id, got {inbox_drw}");
+    assert_eq!(inbox_drw["data"]["mode"], "standalone");
+    assert!(ws.root.join(runs_sub).join("part_drw/drawings/part.SLDDRW").is_file());
+    assert!(!old_task_dir.join("drawings/part.SLDDRW").exists());
+
+    let (err, vendor_drw) = call(3, "cad_drawing", json!({ "file": vendor_step.display().to_string() }));
+    assert!(!err && vendor_drw["ok"] == true, "{vendor_drw}");
+    assert!(vendor_drw["task_id"].is_null(), "Expected standalone null task_id, got {vendor_drw}");
+    assert_eq!(vendor_drw["data"]["mode"], "standalone");
+    let vendor_slddrw = ws.root.join(runs_sub).join("vendor_drw/drawings/vendor.SLDDRW");
+    assert!(vendor_slddrw.is_file());
+
+    // 3. Standalone cad_export on external .SLDDRW while "old_task" is active must NOT attach to "old_task"
+    let ext_slddrw = ext_dir.join("standalone_sheet.SLDDRW");
+    std::fs::write(&ext_slddrw, "stub slddrw").unwrap();
+    let (err, exp_ext) = call(4, "cad_export", json!({ "file": ext_slddrw.display().to_string(), "formats": ["pdf", "dxf"] }));
+    assert!(!err && exp_ext["ok"] == true, "{exp_ext}");
+    assert!(exp_ext.get("task_id").is_none(), "Unexpected task_id on standalone export: {exp_ext}");
+    assert!(ext_dir.join("exports/standalone_sheet.pdf").is_file());
+    assert!(!old_task_dir.join("exports/standalone_sheet.pdf").exists());
+
+    // 4. Delete runs/old_task directory while .cad/active_task.txt STILL points to "old_task"!
+    std::fs::remove_dir_all(&old_task_dir).unwrap();
+    assert!(ws.root.join(".cad/active_task.txt").is_file());
+
+    let (err, after_del_drw) = call(5, "cad_drawing", json!({ "file": "inbox/part.step" }));
+    assert!(!err && after_del_drw["data"]["mode"] == "standalone", "{after_del_drw}");
+
+    let (err, after_del_exp) = call(6, "cad_export", json!({ "file": vendor_slddrw.display().to_string(), "formats": ["pdf"] }));
+    assert!(!err && after_del_exp["ok"] == true, "{after_del_exp}");
+
+    let (err, after_del_insp) = call(7, "cad_inspect", json!({ "file": vendor_slddrw.display().to_string() }));
+    assert!(!err && after_del_insp["data"]["kind"] == "drawing", "{after_del_insp}");
+
+    let (err, after_del_doc) = call(8, "cad_doctor", json!({}));
+    assert!(!err && after_del_doc["active_task"].is_null(), "{after_del_doc}");
+
+    // Gated tool still enforces Spec-First gate when active_task directory was deleted
+    let (err, gated_ver) = call(9, "cad_verify", json!({}));
+    assert!(err && gated_ver["error_code"] == "SPEC_GATE_BLOCKED", "{gated_ver}");
+
+    // 5. cad_drawing(file="all") passes --file all in Spec-linked mode AND enforces GBK MAX_PATH on predicted .SLDDRW!
+    let (err, init_all_ok) = call(10, "cad_spec_init", json!({ "spec": minimal_demo_spec("all_ok_task", "bracket") }));
+    assert!(!err && init_all_ok["ok"] == true, "{init_all_ok}");
+    let (err, all_ok_drw) = call(11, "cad_drawing", json!({ "file": "all" }));
+    assert!(!err && all_ok_drw["ok"] == true, "{all_ok_drw}");
+    assert_eq!(all_ok_drw["task_id"], "all_ok_task");
+    assert_eq!(all_ok_drw["data"]["mode"], "spec");
+    assert_eq!(all_ok_drw["data"]["source_file"], "all");
+
+    // Craft a task where models/<pid>.SLDPRT is 258 ANSI bytes (warn -> allowed by cad_spec_init),
+    // so drawings/<pid>.SLDDRW is 260 ANSI bytes (fail -> rejected by cad_drawing(file="all") with MAX_PATH_EXCEEDED!)
+    let runs_root = ws.root.join(runs_sub);
+    let (_, prefix_bytes) = ansi_byte_len(&format!("{}\\", runs_root.display()));
+    let (_, model_suffix) = ansi_byte_len("\\models\\.SLDPRT");
+    let rem = 258usize.checked_sub(prefix_bytes + model_suffix).unwrap();
+    let tid_len = rem.saturating_sub(12).clamp(1, 64);
+    let pid_len = rem - tid_len;
+    let boundary_tid = "b".repeat(tid_len);
+    let boundary_pid = "p".repeat(pid_len);
+
+    let (_, drw_bytes) = ansi_byte_len(
+        &runs_root
+            .join(&boundary_tid)
+            .join("drawings")
+            .join(format!("{boundary_pid}.SLDDRW"))
+            .display()
+            .to_string(),
+    );
+    assert_eq!(drw_bytes, 260);
+
+    let (err, init_258) = call(12, "cad_spec_init", json!({ "spec": minimal_demo_spec(&boundary_tid, &boundary_pid) }));
+    assert!(!err && init_258["path_check"]["status"] == "warn", "{init_258}");
+
+    let (err, all_maxp) = call(13, "cad_drawing", json!({ "file": "all" }));
+    assert!(err && all_maxp["code"] == "MAX_PATH_EXCEEDED", "Expected MAX_PATH_EXCEEDED for 260-byte .SLDDRW, got {all_maxp}");
+
+    // 6. Windows reserved device names, trailing dots/spaces, ADS, and device namespace rejection
+    for bad_path in [
+        "CON.STEP",
+        "nul.SLDPRT",
+        "COM1.SLDDRW",
+        "runs/LPT9/part.STEP",
+        "part.STEP.",
+        "part.STEP ",
+        "runs/bad./part.STEP",
+        "part.STEP:stream",
+        r"\\.\CON",
+    ] {
+        let (err, p_drw) = call(100, "cad_drawing", json!({ "file": bad_path }));
+        assert!(err && p_drw["code"] == "INVALID_PATH", "bad_path={bad_path}, got={p_drw}");
+        let (err, p_exp) = call(101, "cad_export", json!({ "file": bad_path }));
+        assert!(err && p_exp["code"] == "INVALID_PATH", "bad_path={bad_path}, got={p_exp}");
+        let (err, p_ins) = call(102, "cad_inspect", json!({ "file": bad_path }));
+        assert!(err && p_ins["code"] == "INVALID_PATH", "bad_path={bad_path}, got={p_ins}");
+    }
+
+    let (err, bad_con_spec) = call(110, "cad_spec_init", json!({ "spec": minimal_demo_spec("CON", "bracket") }));
+    assert!(err && bad_con_spec["error_code"] == "SPEC_GATE_BLOCKED", "{bad_con_spec}");
+
+    let _ = std::fs::remove_dir_all(&ext_dir);
 }

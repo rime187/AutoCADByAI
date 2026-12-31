@@ -251,18 +251,25 @@ def release_dir(sw_app: Any) -> bool:
 
 def close_task_docs(sw_app: Any, task_dir: str | Path | None = None, runs_dir: str | Path | None = None) -> int:
     if sw_app is None: return 0
-    scope, docs, doc = (Path(task_dir or runs_dir).resolve() if (task_dir or runs_dir) else None), [], com_safe.get_val(sw_app, "GetFirstDocument")
+    raw_scope = task_dir or runs_dir
+    scope_norm = com_safe.norm_path(raw_scope) if raw_scope else None
+    scope_prefix = (scope_norm + os.sep) if scope_norm else None
+    docs: list[tuple[int, Any]] = []
+    doc = com_safe.get_val(sw_app, "GetFirstDocument")
     while doc is not None:
         p = ""
         with suppress(Exception): p = com_safe.get_val(doc, "GetPathName") or ""
         if p:
-            if scope is None: docs.append(doc)
-            else:
-                with suppress(ValueError): Path(p).resolve().relative_to(scope); docs.append(doc)
+            np = com_safe.norm_path(p)
+            if scope_norm is None or np == scope_norm or (scope_prefix is not None and np.startswith(scope_prefix)):
+                prio = 0 if np.endswith(".slddrw") else (1 if np.endswith(".sldasm") else 2)
+                docs.append((prio, doc))
         try: doc = com_safe.get_val(doc, "GetNext")
         except Exception: break
+    # Close .SLDDRW first, then .SLDASM, then .SLDPRT so parent references release before child parts close
+    docs.sort(key=lambda item: item[0])
     closed = 0
-    for d in docs:
+    for _, d in docs:
         try: com_safe.close_doc(sw_app, d); closed += 1
         except Exception as exc: print(f"[sw_kit.session] warning closing doc: {exc}", file=sys.stderr)
     return closed

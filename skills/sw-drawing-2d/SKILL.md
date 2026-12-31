@@ -87,33 +87,44 @@ Convert any existing `.SLDPRT`, `.SLDASM`, or `.STEP`/`.STP` file on disk **with
 
 ## 4. Custom Drawing Scripts (`cad_run_script(kind="drawing", ...)`)
 
-When bespoke multi-sheet layouts, offset/aligned section lines, detail callouts, or custom annotations are needed inside a Spec task, run a Python script with `cad_run_script(kind="drawing", script=...)`. Pre-populated globals include `sw_app`, `spec`, `task_id`, `run_dir`, `models_dir`, `drawings_dir`, and `DrawingBuilder`:
+When bespoke multi-sheet layouts, offset/aligned section lines, detail callouts, or custom annotations are needed inside a Spec task, run a Python script with `cad_run_script(kind="drawing", script=...)`. Pre-populated globals include `sw_app`, `spec`, `task_id`, `run_dir`, `models_dir`, `drawings_dir`, `DrawingBuilder`, and `com_safe`:
 
 ```python
 import os
 
 part_path = os.path.join(models_dir, "bracket.SLDPRT")
-out_drw = os.path.join(drawings_dir, "bracket.SLDDRW")
+out_drw = os.path.join(drawings_dir, "bracket_custom.SLDDRW")
 
-db = DrawingBuilder(sw_app)
-db.new_drawing(sheet_size="A3", standard="gb", scale=(1, 1))
-v_main = db.place_model_view(part_path, "front", 115.0, 195.0, slot_name="front")
-db.place_unfolded_view(v_main, 115.0, 95.0, slot_name="top")
-db.place_model_view(part_path, "iso", 335.0, 215.0, slot_name="iso")
-db.add_section_view("front", orientation="vertical", offset_mm=0.0, label="A")
-db.add_detail_view("front", center_uv_mm=(0.0, 30.0), radius_mm=18.0, scale_factor=2.0, label="B")
-db.insert_centerlines_and_marks()
-db.populate_title_block_and_notes(
-    stem="bracket",
-    is_assembly=False,
-    title_block={"title": "Mounting Bracket", "material": "6061-T6"},
-    notes=["1. 未注公差按 GB/T 1804-m 级执行。", "2. 锐边倒钝 C0.5，去毛刺。"],
-)
-db.save(out_drw, close=True)
-# Then call cad_export(file="bracket.SLDDRW", formats=["pdf", "dxf", "png"])
+opts = com_safe.SW_OPEN_SILENT | com_safe.SW_OPEN_OVERRIDE_LIGHTWEIGHT
+with com_safe.borrow_doc(sw_app, part_path, options=opts, writable=True, visible=True) as model_doc:
+    db = DrawingBuilder(sw_app)
+    db.new_drawing(sheet_size="A3", standard="gb", scale=(1, 1), projection="first_angle")
+    v_main = db.place_model_view(part_path, "front", 115.0, 205.0, slot_name="main", model_doc=model_doc)
+    db.place_unfolded_view(v_main, 115.0, 95.0, slot_name="top")
+    db.place_model_view(
+        part_path, "iso", 345.0, 205.0, slot_name="iso",
+        display_mode=com_safe.SW_DISPLAY_SHADED_EDGES, model_doc=model_doc,
+    )
+    db.add_section_view(parent_slot="main", orientation="vertical", offset_mm=0.0, label="A")
+    _, layout = db.reflow_views_to_safe_layout(
+        [("A3", (1, 1)), ("A3", (1, 2)), ("A2", (1, 1))],
+        is_assembly=False,
+        has_notes=True,
+    )
+    db.populate_title_block_and_notes(
+        stem="bracket_custom",
+        is_assembly=False,
+        model_doc=model_doc,
+        title_block={"title": "Mounting Bracket (Section A-A)", "material": "6061-T6"},
+        notes=["1. 未注尺寸公差按 GB/T 1804-m 执行；", "2. 锐边倒钝 C0.5，去除毛刺。"],
+        note_xy_mm=layout.get("note_xy_mm"),
+    )
+    db.annotate_smart(model_doc=model_doc, geometry_class="prismatic")
+    db.save(out_drw, close=True)
+# Then call cad_export(file="bracket_custom.SLDDRW", formats=["pdf", "dxf", "png"])
 ```
 
-> **CRITICAL Calibration**: Never call `DocumentVisible(False)` on a `DrawingDoc` — SolidWorks requires `visible=True` for `IView::GetOutline()`, `AutoBalloon5`, `SaveBMP`, and `1:1` DXF/PDF projection.
+> **CRITICAL Calibration**: Never call `DocumentVisible(False)` on a `DrawingDoc` — SolidWorks requires `visible=True` for `IView::GetOutline()`, `AutoBalloon5`, `SaveAs3` print-capture PNG / `SaveBMP`, and `1:1` DXF/PDF projection.
 
 ## 5. The 2D 4-Line Quality Defense
 

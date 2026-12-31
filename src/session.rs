@@ -105,7 +105,8 @@ pub fn is_owned_sw_process(pid: u32, expected_ct: u64, sw_exe: &Path) -> bool {
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } == 0 { return false; }
-        norm_win(&String::from_utf16_lossy(&buf[..len as usize])) == norm_win(&sw_exe.display().to_string())
+        let used = (len as usize).min(buf.len());
+        norm_win(&String::from_utf16_lossy(&buf[..used])) == norm_win(&sw_exe.display().to_string())
     })();
     unsafe { CloseHandle(h); }
     ok

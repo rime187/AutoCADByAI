@@ -140,6 +140,27 @@ def _close_untitled_docs(sw_app: Any) -> None:
             doc = com_safe.get_val(doc, "GetNext")
         for d in to_close: com_safe.ensure_graphics_on(d); com_safe.close_doc(sw_app, d)
 
+def _reconcile_script_output_docs(sw_app: Any, outputs: Sequence[str], worker: _WorkerState | None) -> None:
+    """Park or close any newly saved task docs that a user script left open with close=False."""
+    if not outputs or sw_app is None: return
+    out_norms = {com_safe.norm_path(p): p for p in outputs}
+    with suppress(Exception):
+        doc = com_safe.get_val(sw_app, "GetFirstDocument")
+        open_hits: list[tuple[int, Any, str, str]] = []
+        while doc is not None:
+            p = com_safe.get_val(doc, "GetPathName") or ""
+            if p and (np := com_safe.norm_path(p)) in out_norms:
+                prio = 0 if np.endswith(".slddrw") else (1 if np.endswith(".sldasm") else 2)
+                open_hits.append((prio, doc, np, out_norms[np]))
+            doc = com_safe.get_val(doc, "GetNext")
+        open_hits.sort(key=lambda item: item[0])
+        for _, d, np, orig_p in open_hits:
+            if worker is not None:
+                if np not in worker.pool._entries:
+                    worker.pool.park(sw_app, d, orig_p, writable=True, visible=com_safe.is_doc_visible(d))
+            else:
+                com_safe.close_doc(sw_app, d)
+
 def _cmd_run_script(args: argparse.Namespace, cfg: dict[str, Any], warnings: list[str], worker: _WorkerState | None) -> dict[str, Any]:
     global _ACTIVE_CONTEXT
     script_path, task_dir, spec_path = _req_file(args.script, "Script file"), Path(args.task_dir).resolve(), _req_file(args.spec, "Spec file")
@@ -167,10 +188,13 @@ def _cmd_run_script(args: argparse.Namespace, cfg: dict[str, Any], warnings: lis
         finally:
             _ACTIVE_CONTEXT = None
             if ns is not None: ns.clear()
-            if failed: _close_untitled_docs(sw_app)
+            _close_untitled_docs(sw_app)
             with suppress(Exception): com_safe.ensure_graphics_on(com_safe.get_val(sw_app, "ActiveDoc"), sw_app)
-    after = _snapshot_models(models_dir, drawings_dir)
-    return {"kind": args.kind, "task_id": task_id, "models_dir": str(models_dir), "drawings_dir": str(drawings_dir), "outputs": sorted(p for p, m in after.items() if before.get(p) != m)}
+        after = _snapshot_models(models_dir, drawings_dir)
+        outputs = sorted(p for p, m in after.items() if before.get(p) != m)
+        if not failed:
+            _reconcile_script_output_docs(sw_app, outputs, worker)
+    return {"kind": args.kind, "task_id": task_id, "models_dir": str(models_dir), "drawings_dir": str(drawings_dir), "outputs": outputs}
 
 def _cmd_inspect(args: argparse.Namespace, cfg: dict[str, Any], warnings: list[str], worker: _WorkerState | None) -> dict[str, Any]:
     with _sw_call(cfg, warnings, worker) as sw_app: return inspect.inspect_file(sw_app, _req_file(args.file), include_interferences=bool(args.include_interferences))
@@ -346,11 +370,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 _DISPATCH = {"doctor": _cmd_doctor, "session": _cmd_session, "run-script": _cmd_run_script, "inspect": _cmd_inspect, "verify-readback": _cmd_verify_readback, "render": _cmd_render, "export": _cmd_export, "drawing": _cmd_drawing, "finalize": _cmd_finalize}
 
+def _ensure_utf8_streams() -> None:
+    for stream, err_mode in ((sys.stdin, "replace"), (sys.stdout, "backslashreplace"), (sys.stderr, "backslashreplace")):
+        if isinstance(stream, io.TextIOWrapper):
+            with suppress(Exception):
+                stream.reconfigure(encoding="utf-8", errors=err_mode)
+
 def run_cli(argv: Sequence[str] | None = None, parser: argparse.ArgumentParser | None = None, worker: _WorkerState | None = None) -> tuple[int, dict[str, Any]]:
-    try: args = (parser if parser is not None else build_parser()).parse_args(list(argv) if argv is not None else None)
-    except SystemExit as exc:
-        code = int(exc.code) if isinstance(exc.code, int) else 2
-        return (2 if code != 0 else 0, {"ok": False, "command": (argv[0] if argv else ""), "data": None, "error": {"code": "CLI_ARG_ERROR", "message": f"Invalid CLI arguments (exit={code})"}, "warnings": []})
+    with contextlib.redirect_stdout(sys.stderr):
+        try: args = (parser if parser is not None else build_parser()).parse_args(list(argv) if argv is not None else None)
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 2
+            return (2 if code != 0 else 0, {"ok": False, "command": (argv[0] if argv else ""), "data": None, "error": {"code": "CLI_ARG_ERROR", "message": f"Invalid CLI arguments (exit={code})"}, "warnings": []})
     warnings, cmd = [], args.command
     try:
         cfg = worker.get_config(args.config) if worker is not None else session.load_config(args.config)
@@ -374,6 +405,7 @@ def _temp_env(overrides: dict[str, Any] | None):
 
 def run_worker(stdin: Any = None, stdout: Any = None) -> int:
     """Persistent JSON-lines worker keeping COM, imports, sw_app, and open docs warm across calls."""
+    if stdin is None and stdout is None: _ensure_utf8_streams()
     in_stream, real_stdout, state, parser = (stdin or sys.stdin), (stdout or sys.stdout), _WorkerState(), build_parser()
     def _send(obj: dict[str, Any]) -> None: real_stdout.write(json.dumps(obj, ensure_ascii=True) + "\n"); real_stdout.flush()
     with com_safe.com_session(), contextlib.redirect_stdout(sys.stderr):
@@ -407,6 +439,7 @@ def run_worker(stdin: Any = None, stdout: Any = None) -> int:
     return 0
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _ensure_utf8_streams()
     args = list(argv) if argv is not None else sys.argv[1:]
     if args == ["--worker"]: return run_worker()
     real_stdout = sys.stdout

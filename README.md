@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-  <a href="https://github.com/rime187/sworks-mcp/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Release-v0.1.0-orange.svg" alt="Release v0.1.0" /></a>
+  <a href="https://github.com/rime187/sworks-mcp/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Release-v0.2.0-orange.svg" alt="Release v0.2.0" /></a>
   <img src="https://img.shields.io/badge/SolidWorks-2021--2026-red.svg" alt="SolidWorks 2021-2026" />
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg" alt="Platform: Windows x64" />
   <img src="https://img.shields.io/badge/MCP-Stdio%20%7C%20Streamable%20HTTP-22C55E.svg" alt="MCP: Stdio | Streamable HTTP" />
@@ -82,7 +82,7 @@ By default, `sworks.json` uses `"auto"` for `solidworks_version`, `solidworks_di
    git clone https://github.com/rime187/sworks-mcp.git
    cd sworks-mcp
    ```
-2. Download `sworks-mcp-v0.1.0-windows-x86_64.exe` from [GitHub Releases](https://github.com/rime187/sworks-mcp/releases/latest) and place it at `target\release\sworks-mcp.exe`.
+2. Download `sworks-mcp-v0.2.0-windows-x86_64.exe` from [GitHub Releases](https://github.com/rime187/sworks-mcp/releases/latest) and place it at `target\release\sworks-mcp.exe`.
 3. Verify your environment:
    ```powershell
    .\target\release\sworks-mcp.exe doctor
@@ -258,6 +258,28 @@ Add to `cline_mcp_settings.json` (or Roo Code MCP settings):
 | `cad_render` | **Spec-First** | Renders shaded multi-view PNGs (`SaveBMP` → `zlib` PNG, language-independent `swStandardViews_e`) into `runs/<task_id>/images/`. |
 | `cad_export` | **Spec-First** *(Open for `.SLDDRW`)* | Exports `.SLDPRT`/`.SLDASM` to AP214 STEP (`StepCheck`) and optional single-file STL, or `.SLDDRW` to `PDF` / `1:1 DXF` / `DWG` / `PNG` (`DrawingCheck`). |
 | `cad_finalize` | **Spec-First** | Removes `.scratch/`, closes task docs, releases SW working-dir lock, restores user SW preferences, writes `manifest.json` (including `drawings`), and optionally shuts down SW. |
+
+### Direct CLI Subcommands
+
+Every MCP tool is also exposed as a direct CLI subcommand on `sworks-mcp.exe`:
+
+```powershell
+# Environment & SolidWorks 2021-2026 discovery check
+.\target\release\sworks-mcp.exe doctor
+
+# Standalone one-click 3D-to-2D GB engineering drawing (no spec.json required)
+.\target\release\sworks-mcp.exe drawing path\to\part_or_model.STEP --out-dir runs\step_drw --standard gb --formats slddrw,pdf,dxf,png
+
+# Full assembly drawing pack (BOM + AutoBalloon + cascaded child part drawings + merged _pack.pdf)
+.\target\release\sworks-mcp.exe drawing bracket_shaft_asm.SLDASM --task-id bracket_shaft_demo --pack --standard gb
+
+# Re-export an existing .SLDDRW to vector PDF and 1:1 millimeter DXF with DrawingCheck
+.\target\release\sworks-mcp.exe export runs\step_drw\drawings\part_or_model.SLDDRW --formats pdf,dxf
+
+# Dedicated SolidWorks session lifecycle
+.\target\release\sworks-mcp.exe session status
+.\target\release\sworks-mcp.exe session shutdown
+```
 
 ---
 

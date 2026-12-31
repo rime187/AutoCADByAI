@@ -1,7 +1,7 @@
 use crate::config::{
     check_baseline_doctor_path, check_model_paths, check_spec_model_paths, config_file_path,
-    resolve_model_file, runs_root, sanitize_stem_base, sanitize_task_stem,
-    validate_path_no_traversal, AppConfig, PathLengthStatus,
+    path_is_within, resolve_model_file, runs_root, sanitize_stem_base, sanitize_task_stem,
+    validate_path_no_traversal, validate_safe_id, AppConfig, PathLengthStatus,
 };
 use crate::runner::{runner_args, RunnerEnvelope, RunnerError, RunnerPool, ScratchScriptGuard};
 use crate::session::{fast_offline_session_response, SwSessionLock};
@@ -62,13 +62,19 @@ fn deser_opt_string_or_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Resu
     let v = Option::<Value>::deserialize(d)?;
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(vec![s])),
+        Some(Value::String(s)) => {
+            if s.contains(',') {
+                Ok(Some(s.split(',').map(|p| p.trim().to_string()).collect()))
+            } else {
+                Ok(Some(vec![s]))
+            }
+        }
         Some(Value::Array(arr)) => arr
             .into_iter()
-            .map(|x| x.as_str().map(str::to_string).ok_or_else(|| serde::de::Error::custom("views items must be strings")))
+            .map(|x| x.as_str().map(str::to_string).ok_or_else(|| serde::de::Error::custom("array items must be strings")))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map(Some),
-        _ => Err(serde::de::Error::custom("views must be a string ('auto') or array of strings")),
+        _ => Err(serde::de::Error::custom("expected a string or array of strings")),
     }
 }
 
@@ -78,8 +84,21 @@ fn deser_opt_string_or_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Resu
 #[derive(Debug, Deserialize)] pub struct RunScriptParams { pub kind: String, pub script: String, pub task_id: Option<String>, pub timeout_secs: Option<u64> }
 #[derive(Debug, Deserialize)] pub struct InspectParams { pub file: String, #[serde(default)] pub include_interferences: bool, pub task_id: Option<String> }
 #[derive(Debug, Deserialize)] pub struct VerifyParams { pub task_id: Option<String> }
-#[derive(Debug, Deserialize)] pub struct RenderParams { pub file: String, pub views: Option<Vec<String>>, pub task_id: Option<String> }
-#[derive(Debug, Deserialize)] pub struct ExportParams { pub file: String, pub formats: Option<Vec<String>>, pub verify_step: Option<bool>, pub task_id: Option<String> }
+#[derive(Debug, Deserialize)]
+pub struct RenderParams {
+    pub file: String,
+    #[serde(default, deserialize_with = "deser_opt_string_or_vec")]
+    pub views: Option<Vec<String>>,
+    pub task_id: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+pub struct ExportParams {
+    pub file: String,
+    #[serde(default, deserialize_with = "deser_opt_string_or_vec")]
+    pub formats: Option<Vec<String>>,
+    pub verify_step: Option<bool>,
+    pub task_id: Option<String>,
+}
 #[derive(Debug, Clone, Deserialize)]
 pub struct DrawingParams {
     pub file: String,
@@ -96,6 +115,7 @@ pub struct DrawingParams {
     pub views: Option<Vec<String>>,
     pub sections: Option<Vec<Value>>,
     pub details: Option<Vec<Value>>,
+    #[serde(default, deserialize_with = "deser_opt_string_or_vec")]
     pub formats: Option<Vec<String>>,
     pub dxf_scale_1to1: Option<bool>,
     pub title_block: Option<Value>,
@@ -143,8 +163,70 @@ fn runner_to_outcome(res: anyhow::Result<(RunnerEnvelope, String)>, extra: Value
     }
 }
 
+fn check_paths_not_exceeded(paths: &[PathBuf]) -> Result<(), ToolOutcome> {
+    let mut unique: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for p in paths {
+        let key = p.display().to_string().to_ascii_lowercase();
+        if !unique.iter().any(|u| u.display().to_string().to_ascii_lowercase() == key) {
+            unique.push(p.clone());
+        }
+    }
+    let pc = check_model_paths(&unique).map_err(|e| ToolOutcome::code_err("PATH_CHECK_ERROR", e.to_string()))?;
+    if pc.status == PathLengthStatus::Fail {
+        return Err(ToolOutcome::err(json!({
+            "ok": false,
+            "code": "MAX_PATH_EXCEEDED",
+            "message": format!("Predicted path exceeds Win32 ANSI MAX_PATH (260 bytes): {} bytes (ACP={})", pc.max_bytes, pc.acp),
+            "path_check": pc,
+        })));
+    }
+    Ok(())
+}
+
+fn predicted_spec_drawing_paths(tdir: &Path, spec_doc: &SpecDoc, single_source: Option<&Path>, pack: bool) -> Vec<PathBuf> {
+    let drawings_dir = tdir.join("drawings");
+    let exports_dir = tdir.join("exports");
+    let mut paths = Vec::new();
+    if let Some(src) = single_source {
+        paths.push(src.to_path_buf());
+        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+        paths.push(drawings_dir.join(format!("{stem}.SLDDRW")));
+        let mut drw_id = stem.to_string();
+        for sd in &spec_doc.drawings {
+            if sd.target_id.eq_ignore_ascii_case(stem) || sd.id.eq_ignore_ascii_case(stem) {
+                drw_id = sd.id.clone();
+                paths.push(drawings_dir.join(format!("{}.SLDDRW", sd.id)));
+            }
+        }
+        let is_asm = src.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("sldasm"));
+        if pack && is_asm {
+            paths.push(exports_dir.join(format!("{drw_id}_pack.pdf")));
+            for pt in &spec_doc.parts {
+                paths.push(drawings_dir.join(format!("{}.SLDDRW", pt.id)));
+            }
+        }
+    } else {
+        for sd in &spec_doc.drawings {
+            paths.push(drawings_dir.join(format!("{}.SLDDRW", sd.id)));
+            if pack && sd.target_kind.eq_ignore_ascii_case("assembly") {
+                paths.push(exports_dir.join(format!("{}_pack.pdf", sd.id)));
+            }
+        }
+        for pt in &spec_doc.parts {
+            paths.push(drawings_dir.join(format!("{}.SLDDRW", pt.id)));
+        }
+        for asm in &spec_doc.assemblies {
+            paths.push(drawings_dir.join(format!("{}.SLDDRW", asm.id)));
+            if pack {
+                paths.push(exports_dir.join(format!("{}_pack.pdf", asm.id)));
+            }
+        }
+    }
+    paths
+}
+
 pub async fn cad_doctor(state: &AppState, params: DoctorParams) -> ToolOutcome {
-    let resolved_task = state.spec_manager.resolve_task_id(params.task_id.as_deref()).ok();
+    let resolved_task = state.spec_manager.active_existing_task_id(params.task_id.as_deref());
     let task_dir = resolved_task.as_deref().map(|tid| state.spec_manager.task_dir(tid));
     let sw_resolved = state.config.resolve_solidworks().ok();
     let sw_exe = sw_resolved.as_ref().map(|i| i.exe.clone()).unwrap_or_else(|| state.config.resolved_sw_exe());
@@ -292,8 +374,33 @@ pub async fn cad_run_script(state: &AppState, params: RunScriptParams) -> ToolOu
 }
 
 pub async fn cad_inspect(state: &AppState, params: InspectParams) -> ToolOutcome {
-    let tid = state.spec_manager.resolve_task_id(params.task_id.as_deref()).ok();
-    let file = match resolve_existing_file(state, tid.as_deref(), &params.file) { Ok(p) => p, Err(o) => return o };
+    if let Err(e) = validate_path_no_traversal(&params.file) {
+        return ToolOutcome::code_err("INVALID_PATH", e.to_string());
+    }
+    let file = if let Some(raw_tid) = params.task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(e) = validate_safe_id(raw_tid, "task_id") {
+            return ToolOutcome::code_err("INVALID_PATH", e.to_string());
+        }
+        match resolve_existing_file(state, Some(raw_tid), &params.file) {
+            Ok(p) => p,
+            Err(o) => return o,
+        }
+    } else {
+        let active_tid = state.spec_manager.active_existing_task_id(None);
+        match active_tid
+            .as_deref()
+            .and_then(|tid| resolve_existing_file(state, Some(tid), &params.file).ok())
+        {
+            Some(p) => p,
+            None => match resolve_existing_file(state, None, &params.file) {
+                Ok(p) => p,
+                Err(o) => return o,
+            },
+        }
+    };
+    if let Err(o) = check_paths_not_exceeded(std::slice::from_ref(&file)) {
+        return o;
+    }
     let lock = match state.sw_lock.acquire().await { Ok(l) => l, Err(e) => return ToolOutcome::code_err("LOCK_ERROR", e.to_string()) };
     let args = runner_args(&state.repo_root, "inspect", &[("--file", file.display().to_string())], &[("--include-interferences", params.include_interferences)]);
     let out = runner_to_outcome(state.run_py(&args, &[], state.config.python_timeout_secs).await, json!({ "file": file.display().to_string() }));
@@ -368,13 +475,13 @@ pub async fn cad_export(state: &AppState, params: ExportParams) -> ToolOutcome {
         };
         let linked = state.spec_manager.enforce_gate(None).ok().and_then(|(tid, tdir, _, _)| {
             let cand = resolve_model_file(&state.repo_root, &state.config, Some(&tid), &params.file).ok()?;
-            (cand.is_file() && cand.starts_with(&tdir)).then_some((tid, tdir, cand))
+            (cand.is_file() && path_is_within(&cand, &tdir)).then_some((tid, tdir, cand))
         });
         let out = if let Some((tid, tdir, cand)) = linked {
             let out_dir = tdir.join("exports");
             run_drawing_export(state, &cand, &out_dir, formats, json!({ "task_id": tid, "file": cand.display().to_string() })).await
         } else {
-            let active_tid = state.spec_manager.enforce_gate(None).ok().map(|t| t.0);
+            let active_tid = state.spec_manager.active_existing_task_id(None);
             match resolve_existing_file(state, None, &params.file)
                 .or_else(|e| match active_tid.as_deref() {
                     Some(tid) => resolve_existing_file(state, Some(tid), &params.file),
@@ -423,6 +530,15 @@ pub async fn cad_export(state: &AppState, params: ExportParams) -> ToolOutcome {
 }
 
 async fn run_drawing_export(state: &AppState, file: &Path, out_dir: &Path, formats: Vec<String>, extra: Value) -> ToolOutcome {
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("drawing");
+    let mut check_targets = Vec::with_capacity(formats.len() + 1);
+    check_targets.push(file.to_path_buf());
+    for fmt in &formats {
+        check_targets.push(out_dir.join(format!("{stem}.{fmt}")));
+    }
+    if let Err(o) = check_paths_not_exceeded(&check_targets) {
+        return o;
+    }
     if let Err(e) = std::fs::create_dir_all(out_dir) {
         return ToolOutcome::code_err("IO_ERROR", e.to_string());
     }
@@ -445,16 +561,16 @@ fn is_supported_drawing_source(path: &Path) -> bool {
 }
 
 pub async fn cad_drawing(state: &AppState, params: DrawingParams) -> ToolOutcome {
-    let raw_file = params.file.trim();
-    if raw_file.is_empty() {
+    if params.file.trim().is_empty() {
         return ToolOutcome::code_err("INVALID_PATH", "File path cannot be empty");
     }
-    let is_all = raw_file.eq_ignore_ascii_case("all");
+    let is_all = params.file.trim().eq_ignore_ascii_case("all");
     if !is_all {
-        if let Err(e) = validate_path_no_traversal(raw_file) {
+        if let Err(e) = validate_path_no_traversal(&params.file) {
             return ToolOutcome::code_err("INVALID_PATH", e.to_string());
         }
     }
+    let raw_file = params.file.trim();
     if let Some(od) = params.out_dir.as_deref() {
         if let Err(e) = validate_path_no_traversal(od) {
             return ToolOutcome::code_err("INVALID_PATH", e.to_string());
@@ -546,14 +662,17 @@ pub async fn cad_drawing(state: &AppState, params: DrawingParams) -> ToolOutcome
 
     let resolved_ctx: Result<(Option<String>, PathBuf, Option<PathBuf>, String), ToolOutcome> = (|| {
         if params.task_id.is_some() || is_all {
-            let (tid, tdir, spath, _) = state.spec_manager.enforce_gate(params.task_id.as_deref()).map_err(ToolOutcome::from_gate_error)?;
+            let (tid, tdir, spath, sdoc) = state.spec_manager.enforce_gate(params.task_id.as_deref()).map_err(ToolOutcome::from_gate_error)?;
             let resolved_file = if is_all {
+                check_paths_not_exceeded(&predicted_spec_drawing_paths(&tdir, &sdoc, None, params.pack))?;
                 "all".to_string()
             } else {
                 if !is_supported_drawing_source(Path::new(raw_file)) {
                     return Err(ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported 3D source file '{raw_file}'; expected .SLDPRT, .SLDASM, .STEP, or .STP")));
                 }
-                resolve_existing_file(state, Some(&tid), raw_file)?.display().to_string()
+                let src = resolve_existing_file(state, Some(&tid), raw_file)?;
+                check_paths_not_exceeded(&predicted_spec_drawing_paths(&tdir, &sdoc, Some(&src), params.pack))?;
+                src.display().to_string()
             };
             for sub in ["models", "drawings", "exports", "images", ".scratch"] {
                 std::fs::create_dir_all(tdir.join(sub)).map_err(|e| ToolOutcome::code_err("IO_ERROR", e.to_string()))?;
@@ -566,9 +685,10 @@ pub async fn cad_drawing(state: &AppState, params: DrawingParams) -> ToolOutcome
         }
 
         if params.out_dir.is_none() {
-            if let Ok((active_tid, active_tdir, active_spath, _)) = state.spec_manager.enforce_gate(None) {
+            if let Ok((active_tid, active_tdir, active_spath, active_sdoc)) = state.spec_manager.enforce_gate(None) {
                 if let Ok(cand) = resolve_model_file(&state.repo_root, &state.config, Some(&active_tid), raw_file) {
-                    if cand.is_file() && cand.starts_with(&active_tdir) {
+                    if cand.is_file() && path_is_within(&cand, &active_tdir) {
+                        check_paths_not_exceeded(&predicted_spec_drawing_paths(&active_tdir, &active_sdoc, Some(&cand), params.pack))?;
                         for sub in ["models", "drawings", "exports", "images", ".scratch"] {
                             std::fs::create_dir_all(active_tdir.join(sub)).map_err(|e| ToolOutcome::code_err("IO_ERROR", e.to_string()))?;
                         }
@@ -594,19 +714,17 @@ pub async fn cad_drawing(state: &AppState, params: DrawingParams) -> ToolOutcome
             None => runs_root(&state.repo_root, &state.config).join(&safe_task_name),
         };
 
-        let mut check_targets = vec![task_dir.join("drawings").join(format!("{safe_stem}.SLDDRW"))];
+        let mut check_targets = vec![
+            src_file.clone(),
+            task_dir.join("drawings").join(format!("{safe_stem}.SLDDRW")),
+        ];
         if raw_stem != safe_stem && !raw_stem.is_empty() {
             check_targets.push(task_dir.join("drawings").join(format!("{raw_stem}.SLDDRW")));
         }
-        let pc = check_model_paths(&check_targets).map_err(|e| ToolOutcome::code_err("PATH_CHECK_ERROR", e.to_string()))?;
-        if pc.status == PathLengthStatus::Fail {
-            return Err(ToolOutcome::err(json!({
-                "ok": false,
-                "code": "MAX_PATH_EXCEEDED",
-                "message": format!("Predicted drawing path exceeds Win32 ANSI MAX_PATH (260 bytes): {} bytes (ACP={})", pc.max_bytes, pc.acp),
-                "path_check": pc,
-            })));
+        if params.pack {
+            check_targets.push(task_dir.join("exports").join(format!("{safe_stem}_pack.pdf")));
         }
+        check_paths_not_exceeded(&check_targets)?;
         for sub in ["models", "drawings", "exports", "images", ".scratch"] {
             std::fs::create_dir_all(task_dir.join(sub)).map_err(|e| ToolOutcome::code_err("IO_ERROR", e.to_string()))?;
         }
@@ -831,9 +949,11 @@ mod tests {
     async fn concurrent_finalize_and_run_script_do_not_race_on_scratch_or_gate() {
         let tmp = std::env::temp_dir().join(format!("sw_cad_race_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let mut cfg = AppConfig::default();
-        cfg.python = "cmd.exe".into();
-        cfg.python_timeout_secs = 5;
+        let cfg = AppConfig {
+            python: "cmd.exe".into(),
+            python_timeout_secs: 5,
+            ..Default::default()
+        };
 
         let mgr = SpecManager::with_schema_value(tmp.clone(), cfg.clone(), &test_fixtures::embedded_schema()).unwrap();
         let init = mgr.init_spec(SpecInput::Json(test_fixtures::valid_spec("race_demo"))).unwrap();

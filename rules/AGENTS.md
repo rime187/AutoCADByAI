@@ -11,7 +11,7 @@ When the `sworks-mcp` plugin is enabled, follow these mandatory rules on every C
    - Always visually inspect `cad_render` multi-view PNGs (`runs/<task_id>/images/`) and every generated 2D drawing sheet `<stem>_drw.png` via `read_file` to verify clean layout without view, dimension, balloon, BOM, or title-block collisions.
    - Whenever `cad_verify` reports assembly interference, visually inspect the focused interference-highlight PNGs (`runs/<task_id>/images/interferences/`) before fixing transforms or mates.
 5. **Clean Finalization & Isolation**:
-   - Always call `cad_finalize` at the end of a Spec task so `.scratch/` temporary scripts are removed, SolidWorks working directory locks are released, and all backed-up user SolidWorks preferences (including STEP and `1:1` DXF preferences) are restored.
+   - Always call `cad_finalize` at the end of a Spec task so `.scratch/` temporary scripts are removed, SolidWorks working directory locks are released, and all backed-up user SolidWorks preferences (including STEP, `1:1` DXF, and print-capture PNG preferences) are restored.
    - Use `cad_session(action="shutdown")` when ending the session. Never attach to or kill user SolidWorks windows (`sw_kit` manages only its dedicated `PID + start_time` instance).
 6. **3D + 2D Scope Boundary**:
    - `sworks-mcp` covers the **full 3D + 2D engineering loop** (`.SLDPRT`, `.SLDASM`, `.SLDDRW` GB/ISO/ANSI 2D drawings, BOM & AutoBalloon, `pack=true` multi-page PDF drawing packs, `1:1` DXF/DWG & PDF export, `cad_verify`, PNG renders, AP214 STEP / optional STL export, and direct `.STEP/.STP` import-to-2D drawing generation).

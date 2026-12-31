@@ -24,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from sw_kit import session as sw_session  # noqa: E402
+from sw_kit import export as sw_export, session as sw_session  # noqa: E402
 
 EXE_PATH = REPO_ROOT / "target" / "release" / "sworks-mcp.exe"
 DEMO_SPEC_PATH = REPO_ROOT / "tests" / "demo_spec.json"
@@ -88,6 +88,51 @@ pb.turn_steps(
 
 out_path = os.path.join(models_dir, f"{part_spec['id']}.SLDPRT")
 pb.save(out_path, expected_body_count=part_spec["expected"]["body_count"], props={"Part": part_spec["id"]})
+"""
+
+CUSTOM_DRAWING_SCRIPT = r"""import os
+
+part_path = os.path.join(models_dir, "bracket.SLDPRT")
+out_drw = os.path.join(drawings_dir, "bracket_custom.SLDDRW")
+
+opts = com_safe.SW_OPEN_SILENT | com_safe.SW_OPEN_OVERRIDE_LIGHTWEIGHT
+with com_safe.borrow_doc(sw_app, part_path, options=opts, writable=True, visible=True) as model_doc:
+    db = DrawingBuilder(sw_app)
+    db.new_drawing(sheet_size="A3", standard="gb", scale=(1, 1), projection="first_angle")
+    v_main = db.place_model_view(part_path, "front", 115.0, 205.0, slot_name="main", model_doc=model_doc)
+    db.place_unfolded_view(v_main, 115.0, 95.0, slot_name="top")
+    db.place_model_view(
+        part_path,
+        "iso",
+        345.0,
+        205.0,
+        slot_name="iso",
+        display_mode=com_safe.SW_DISPLAY_SHADED_EDGES,
+        model_doc=model_doc,
+    )
+    db.add_section_view(parent_slot="main", orientation="vertical", offset_mm=0.0, label="A")
+    _, layout = db.reflow_views_to_safe_layout(
+        [("A3", (1, 1)), ("A3", (1, 2)), ("A2", (1, 1))],
+        is_assembly=False,
+        has_notes=True,
+    )
+    db.populate_title_block_and_notes(
+        stem="bracket_custom",
+        is_assembly=False,
+        model_doc=model_doc,
+        title_block={
+            "title": "Holed L-Bracket (Section A-A)",
+            "drawing_no": "BRK-CUST-01",
+            "material": "6061-T6",
+        },
+        notes=[
+            "1. 未注尺寸公差按 GB/T 1804-m 执行；",
+            "2. 锐边倒钝 C0.5，去除毛刺。",
+        ],
+        note_xy_mm=layout.get("note_xy_mm"),
+    )
+    db.annotate_smart(model_doc=model_doc, geometry_class="prismatic")
+    db.save(out_drw, close=True)
 """
 
 
@@ -369,10 +414,16 @@ def assert_scratch_empty(task_dir: Path) -> None:
 def assert_session_cleanly_shut_down(prev_pid: int | None, prev_ct: int | None) -> None:
     cad_dir = REPO_ROOT / ".cad"
     assert not (cad_dir / "sw_pid.txt").exists(), ".cad/sw_pid.txt still exists after shutdown"
-    assert not (cad_dir / "sw_pref_orig.txt").exists(), ".cad/sw_pref_orig.txt still exists after shutdown"
-    assert not (cad_dir / "sw_export_prefs_orig.json").exists(), ".cad/sw_export_prefs_orig.json still exists after shutdown"
-    assert not (cad_dir / "sw_dxf_prefs_orig.json").exists(), ".cad/sw_dxf_prefs_orig.json still exists after shutdown"
-    assert not (cad_dir / "sw_img_prefs_orig.json").exists(), ".cad/sw_img_prefs_orig.json still exists after shutdown"
+    for pref_name in (
+        "sw_pref_orig.txt",
+        "sw_export_prefs_orig.json",
+        "sw_anim_prefs_orig.json",
+        "sw_dxf_prefs_orig.json",
+        "sw_img_prefs_orig.json",
+    ):
+        assert not (cad_dir / pref_name).exists(), f".cad/{pref_name} still exists after shutdown"
+    leftover_orig = [p.name for p in cad_dir.glob("*orig*")] if cad_dir.is_dir() else []
+    assert not leftover_orig, f"Expected 0 *orig* backup files in .cad/, found: {leftover_orig}"
     if prev_pid is not None and prev_ct is not None:
         cfg = sw_session.load_config(REPO_ROOT / "sworks.json")
         assert not sw_session.is_owned_process(prev_pid, prev_ct, cfg["_sw_exe"]), (
@@ -595,6 +646,10 @@ def run_stdio_acceptance() -> None:
         pack_pdf_path = asm_drw_data.get("pack_pdf")
         assert pack_pdf_path, f"Expected non-empty pack_pdf path in pack=True result: {asm_drw_data}"
         assert_valid_pdf(pack_pdf_path)
+        pack_pdf_chk = sw_export.verify_pdf_file(pack_pdf_path)
+        assert pack_pdf_chk["passed"] is True and pack_pdf_chk["page_count"] >= 3, (
+            f"Expected >= 3 merged pages in pack PDF, got: {pack_pdf_chk}"
+        )
 
         log("Inspecting bracket_shaft_asm.SLDDRW via cad_inspect...")
         is_err, drw_insp = client.call_tool(
@@ -605,6 +660,53 @@ def run_stdio_acceptance() -> None:
         assert drw_insp["data"]["kind"] == "drawing", f"Expected kind=='drawing': {drw_insp}"
         assert drw_insp["data"]["view_count"] >= 3, f"Expected view_count >= 3: {drw_insp}"
         assert drw_insp["data"]["bom_part_row_count"] >= 2, f"Expected bom_part_row_count >= 2: {drw_insp}"
+        assert drw_insp["data"]["balloon_count"] >= 1, f"Expected balloon_count >= 1: {drw_insp}"
+
+        # 9c. Custom DrawingBuilder script via cad_run_script(kind="drawing") + cad_inspect + cad_export(.SLDDRW)
+        log("Running custom DrawingBuilder script via cad_run_script(kind='drawing')...")
+        is_err, cust_drw_res = client.call_tool(
+            "cad_run_script",
+            {"kind": "drawing", "script": CUSTOM_DRAWING_SCRIPT, "task_id": STDIO_TASK_ID},
+        )
+        assert not is_err and cust_drw_res["ok"] is True, (
+            f"cad_run_script(kind='drawing') failed: {cust_drw_res}"
+        )
+        assert_scratch_empty(task_dir)
+        cust_slddrw = task_dir / "drawings" / "bracket_custom.SLDDRW"
+        assert cust_slddrw.is_file() and cust_slddrw.stat().st_size > 0, (
+            f"Expected custom .SLDDRW output at {cust_slddrw}"
+        )
+
+        is_err, cust_insp = client.call_tool(
+            "cad_inspect",
+            {"file": "bracket_custom.SLDDRW", "task_id": STDIO_TASK_ID},
+        )
+        assert not is_err and cust_insp["ok"] is True, f"cad_inspect(bracket_custom.SLDDRW) failed: {cust_insp}"
+        assert cust_insp["data"]["kind"] == "drawing"
+        assert cust_insp["data"]["view_count"] >= 4, f"Expected >= 4 views (incl. Section A-A): {cust_insp}"
+        assert cust_insp["data"]["dimension_count"] >= 1, f"Expected >= 1 dimension on custom drawing: {cust_insp}"
+
+        log("Re-exporting bracket_custom.SLDDRW to PDF/1:1 DXF/PNG via cad_export + DrawingCheck...")
+        is_err, cust_exp = client.call_tool(
+            "cad_export",
+            {
+                "file": "bracket_custom.SLDDRW",
+                "formats": ["pdf", "dxf", "png"],
+                "task_id": STDIO_TASK_ID,
+            },
+        )
+        assert not is_err and cust_exp["ok"] is True, f"cad_export(bracket_custom.SLDDRW) failed: {cust_exp}"
+        cust_exports = cust_exp["data"]["exports"]
+        assert len(cust_exports) == 3, f"Expected 3 drawing exports (pdf, dxf, png), got: {cust_exports}"
+        by_fmt = {e["format"]: e for e in cust_exports}
+        for req_fmt in ("pdf", "dxf", "png"):
+            assert req_fmt in by_fmt, f"Missing {req_fmt} export in {cust_exports}"
+            assert by_fmt[req_fmt]["drawing_check"]["passed"] is True, (
+                f"DrawingCheck failed for {req_fmt}: {by_fmt[req_fmt]}"
+            )
+        assert_valid_pdf(by_fmt["pdf"]["path"])
+        assert_valid_dxf(by_fmt["dxf"]["path"])
+        assert_valid_png(by_fmt["png"]["path"])
 
         # Record owned PID before finalize/shutdown
         is_err, sess_before = client.call_tool("cad_session", {"action": "status"})
@@ -620,12 +722,18 @@ def run_stdio_acceptance() -> None:
         assert not is_err and fin_res["ok"] is True, f"cad_finalize failed: {fin_res}"
         assert fin_res["scratch_removed"] is True
         assert not (task_dir / ".scratch").exists()
+        assert not (REPO_ROOT / ".cad" / "active_task.txt").exists()
         manifest_file = Path(fin_res["manifest_path"])
         assert manifest_file.is_file()
         manifest_json = json.loads(manifest_file.read_text(encoding="utf-8"))
-        assert "drawings" in manifest_json["artifacts"], f"Missing drawings in manifest: {manifest_json}"
-        assert len(manifest_json["artifacts"]["drawings"]) >= 3, (
-            f"Expected >= 3 drawings in manifest artifacts: {manifest_json['artifacts']}"
+        arts = manifest_json["artifacts"]
+        for req_key in ("models", "drawings", "exports", "checks", "images"):
+            assert req_key in arts and len(arts[req_key]) >= 1, (
+                f"Expected non-empty '{req_key}' in manifest artifacts: {arts}"
+            )
+        assert len(arts["models"]) >= 3, f"Expected >= 3 models in manifest: {arts['models']}"
+        assert len(arts["drawings"]) >= 4, (
+            f"Expected >= 4 drawings (pack + custom) in manifest: {arts['drawings']}"
         )
 
         is_err, sd_res = client.call_tool("cad_session", {"action": "shutdown"})
@@ -691,7 +799,24 @@ def run_http_acceptance() -> None:
         assert_valid_dxf(resolve_drawing_artifact(sd0, standalone_dir, "bracket", "dxf"))
         assert_valid_png(resolve_drawing_artifact(sd0, standalone_dir, "bracket", "png"))
 
-        # 2. cad_spec_init with HTTP task_id AND drawings[] contract
+        # 1c. Standalone Spec-Free cad_export on .SLDDRW (NO active task initialized!)
+        log("Testing standalone Spec-free cad_export on .SLDDRW via HTTP before cad_spec_init...")
+        is_err, st_drw_exp = client.call_tool(
+            "cad_export",
+            {
+                "file": f"runs/{STANDALONE_STEP_DIR_NAME}/drawings/bracket.SLDDRW",
+                "formats": ["pdf", "dxf"],
+            },
+        )
+        assert not is_err and st_drw_exp["ok"] is True, (
+            f"Standalone Spec-free cad_export(.SLDDRW) failed: {st_drw_exp}"
+        )
+        for exp_entry in st_drw_exp["data"]["exports"]:
+            assert exp_entry["drawing_check"]["passed"] is True, (
+                f"Standalone cad_export DrawingCheck failed: {exp_entry}"
+            )
+
+        # 2. cad_spec_init with HTTP task_id AND drawings[] contract (part + BOM assembly)
         http_spec = copy.deepcopy(json.loads(DEMO_SPEC_PATH.read_text(encoding="utf-8")))
         http_spec["meta"]["task_id"] = HTTP_TASK_ID
         http_spec["drawings"] = [
@@ -699,11 +824,24 @@ def run_http_acceptance() -> None:
                 "id": "bracket",
                 "target_id": "bracket",
                 "target_kind": "part",
+                "formats": ["slddrw", "pdf", "dxf", "png"],
                 "expected": {
                     "min_views": 3,
                     "min_dimensions": 1,
                 },
-            }
+            },
+            {
+                "id": "bracket_shaft_asm",
+                "target_id": "bracket_shaft_asm",
+                "target_kind": "assembly",
+                "formats": ["slddrw", "pdf", "dxf", "png"],
+                "expected": {
+                    "min_views": 3,
+                    "min_dimensions": 1,
+                    "require_bom": True,
+                    "min_balloons": 1,
+                },
+            },
         ]
         is_err, spec_init = client.call_tool("cad_spec_init", {"spec": http_spec})
         assert not is_err and spec_init["ok"] is True, f"HTTP cad_spec_init failed: {spec_init}"
@@ -720,15 +858,17 @@ def run_http_acceptance() -> None:
             assert not is_err and res["ok"] is True, f"HTTP cad_run_script({kind}) failed: {res}"
             assert_scratch_empty(task_dir)
 
-        # 3b. Generate Spec-linked 2D drawing for bracket.SLDPRT to satisfy spec.drawings[]
-        log("Generating Spec-linked 2D drawing for bracket.SLDPRT via HTTP...")
+        # 3b. Batch-generate Spec-linked 2D drawings (file='all') to satisfy spec.drawings[]
+        log("Generating Spec-linked 2D drawings (file='all') via HTTP...")
         is_err, http_drw = client.call_tool(
             "cad_drawing",
-            {"file": "bracket.SLDPRT", "task_id": HTTP_TASK_ID},
+            {"file": "all", "task_id": HTTP_TASK_ID},
         )
-        assert not is_err and http_drw["ok"] is True, f"HTTP cad_drawing(bracket) failed: {http_drw}"
+        assert not is_err and http_drw["ok"] is True, f"HTTP cad_drawing(all) failed: {http_drw}"
         http_drw_data = unwrap_drawing_payload(http_drw)
-        assert http_drw_data["drawings"][0]["drawing_check"]["passed"] is True
+        assert len(http_drw_data["drawings"]) == 2, f"Expected 2 drawings for file='all': {http_drw_data}"
+        for d_entry in http_drw_data["drawings"]:
+            assert d_entry["drawing_check"]["passed"] is True, f"HTTP DrawingCheck failed: {d_entry}"
 
         # 4. cad_inspect
         is_err, insp = client.call_tool(
@@ -743,9 +883,10 @@ def run_http_acceptance() -> None:
         is_err, ver = client.call_tool("cad_verify", {"task_id": HTTP_TASK_ID})
         assert not is_err and ver["passed"] is True, f"HTTP cad_verify failed: {ver}"
         drw_results = ver["report"].get("drawing_results", [])
-        assert len(drw_results) == 1, f"Expected 1 drawing_results entry in verify report: {ver['report']}"
-        assert drw_results[0]["id"] == "bracket" and drw_results[0]["passed"] is True, (
-            f"Expected bracket drawing verification pass: {drw_results}"
+        assert len(drw_results) == 2, f"Expected 2 drawing_results entries in verify report: {ver['report']}"
+        assert {d["id"] for d in drw_results} == {"bracket", "bracket_shaft_asm"}
+        assert all(d["passed"] is True for d in drw_results), (
+            f"Expected all spec.drawings[] verifications to pass: {drw_results}"
         )
 
         # 6. cad_render
@@ -778,7 +919,14 @@ def run_http_acceptance() -> None:
         assert not is_err and fin["ok"] is True, f"HTTP cad_finalize failed: {fin}"
         assert fin["scratch_removed"] is True
         assert not (task_dir / ".scratch").exists()
-        assert Path(fin["manifest_path"]).is_file()
+        assert not (REPO_ROOT / ".cad" / "active_task.txt").exists()
+        http_manifest_path = Path(fin["manifest_path"])
+        assert http_manifest_path.is_file()
+        http_manifest = json.loads(http_manifest_path.read_text(encoding="utf-8"))
+        for req_key in ("models", "drawings", "exports", "checks", "images"):
+            assert req_key in http_manifest["artifacts"] and len(http_manifest["artifacts"][req_key]) >= 1, (
+                f"Expected non-empty '{req_key}' in HTTP manifest: {http_manifest['artifacts']}"
+            )
         assert_session_cleanly_shut_down(owned_pid, owned_ct)
     finally:
         client.close()

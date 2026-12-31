@@ -1,10 +1,13 @@
 [package]
 name = "sworks-mcp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Lightweight Rust MCP server and CLI for SolidWorks 2021-2026 automation"
+description = "Spec-First Rust MCP server and CLI for SolidWorks 2021-2026 3D CAD modeling, assembly verification, and GB/ISO/ANSI 2D engineering drawings"
 license = "MIT"
 repository = "https://github.com/rime187/sworks-mcp"
+readme = "README.md"
+keywords = ["mcp", "solidworks", "cad", "engineering-drawing", "automation"]
+categories = ["command-line-utilities", "development-tools", "simulation"]
 
 [dependencies]
 anyhow = "1"

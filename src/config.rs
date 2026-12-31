@@ -2,7 +2,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use windows_sys::Win32::Globalization::{GetACP, WideCharToMultiByte, CP_ACP};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
@@ -250,8 +250,16 @@ pub fn discover_repo_root() -> Result<PathBuf> {
 pub fn load_config(repo_root: &Path) -> Result<AppConfig> {
     let path = config_file_path(repo_root);
     let raw = std::fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let cfg: AppConfig = serde_json::from_str(&raw).with_context(|| format!("Failed to parse {}", path.display()))?;
+    let clean = raw.trim_start_matches('\u{feff}');
+    let cfg: AppConfig = serde_json::from_str(clean).with_context(|| format!("Failed to parse {}", path.display()))?;
     parse_sw_version_year(&cfg.solidworks_version)?;
+    if cfg.runs_dir.trim().is_empty() {
+        bail!("runs_dir in {} cannot be empty", path.display());
+    }
+    validate_path_no_traversal(&cfg.runs_dir).with_context(|| format!("Invalid runs_dir in {}", path.display()))?;
+    if !cfg.sw_memory_recycle_gb.is_finite() || cfg.sw_memory_recycle_gb <= 0.0 {
+        bail!("sw_memory_recycle_gb in {} must be a finite positive number", path.display());
+    }
     Ok(cfg)
 }
 
@@ -320,6 +328,27 @@ pub fn check_baseline_doctor_path(repo_root: &Path, config: &AppConfig) -> Resul
     ])
 }
 
+pub fn is_windows_reserved_device_stem(seg: &str) -> bool {
+    let base = seg
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '\t', '.']);
+    if base.is_empty() {
+        return false;
+    }
+    let up = base.to_ascii_uppercase();
+    if matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$") {
+        return true;
+    }
+    if let Some(rest) = up.strip_prefix("COM").or_else(|| up.strip_prefix("LPT")) {
+        if matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{00b9}" | "\u{00b2}" | "\u{00b3}") {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn sanitize_stem_base(stem: &str) -> String {
     let mut s = String::with_capacity(stem.len().min(44));
     for ch in stem.chars() {
@@ -336,12 +365,15 @@ pub fn sanitize_stem_base(stem: &str) -> String {
     if trimmed.is_empty() || (!stem.is_ascii() && alnum_count < 2) {
         return "ext_model".into();
     }
-    let capped = if trimmed.len() > 44 {
-        trimmed[..44].trim_end_matches(['_', '-'])
-    } else {
-        trimmed
+    let capped = match trimmed.get(..44) {
+        Some(sub) => sub.trim_end_matches(['_', '-']),
+        None => trimmed,
     };
-    if capped.is_empty() { "ext_model".into() } else { capped.to_string() }
+    if capped.is_empty() || is_windows_reserved_device_stem(capped) {
+        "ext_model".into()
+    } else {
+        capped.to_string()
+    }
 }
 
 pub fn sanitize_task_stem(stem: &str) -> String {
@@ -350,29 +382,87 @@ pub fn sanitize_task_stem(stem: &str) -> String {
 
 pub fn validate_safe_id(id: &str, label: &str) -> Result<()> {
     if id.is_empty() { bail!("{label} cannot be empty"); }
+    if id.len() > 64 { bail!("{label} '{id}' exceeds maximum length of 64 characters"); }
     if id.contains("..") || id.contains(['/', '\\', '\0']) { bail!("{label} '{id}' contains forbidden path characters"); }
+    if !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) {
+        bail!("{label} '{id}' must start with an ASCII alphanumeric character");
+    }
     if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         bail!("{label} '{id}' must contain only ASCII alphanumeric, '_' or '-' characters");
+    }
+    if is_windows_reserved_device_stem(id) {
+        bail!("{label} '{id}' is a reserved Windows device name");
     }
     Ok(())
 }
 
 pub fn validate_path_no_traversal(file: &str) -> Result<()> {
-    let trimmed = file.trim();
-    if trimmed.is_empty() { bail!("File path cannot be empty"); }
-    if trimmed.contains('\0') { bail!("File path contains NUL byte"); }
+    if file.trim().is_empty() { bail!("File path cannot be empty"); }
+    if file.contains('\0') { bail!("File path contains NUL byte"); }
+    if file.chars().any(|c| (c as u32) < 0x20) {
+        bail!("File path contains control characters in '{file}'");
+    }
+    let raw = file.trim_start_matches([' ', '\t']);
+    for (idx, seg) in raw.split(['/', '\\']).enumerate() {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == ".." {
+            bail!("Path traversal ('..') is forbidden in '{file}'");
+        }
+        if idx == 0 && seg.len() == 2 && seg.as_bytes()[0].is_ascii_alphabetic() && seg.as_bytes()[1] == b':' {
+            continue;
+        }
+        if seg != "." && (seg.ends_with('.') || seg.ends_with(' ')) {
+            bail!("Trailing dots or spaces in path segment '{seg}' are forbidden in '{file}'");
+        }
+        if is_windows_reserved_device_stem(seg) {
+            bail!("Reserved Windows device name '{seg}' is forbidden in '{file}'");
+        }
+    }
     let (mut has_prefix, mut has_root) = (false, false);
-    for comp in Path::new(trimmed).components() {
+    for comp in Path::new(raw).components() {
         match comp {
             Component::ParentDir => bail!("Path traversal ('..') is forbidden in '{file}'"),
-            Component::Prefix(_) => has_prefix = true,
+            Component::Prefix(p) => {
+                if matches!(p.kind(), Prefix::DeviceNS(_)) {
+                    bail!("Win32 device namespace paths are forbidden in '{file}'");
+                }
+                has_prefix = true;
+            }
             Component::RootDir => has_root = true,
-            _ => {}
+            Component::Normal(os) => {
+                let s = os.to_string_lossy();
+                if s.contains(['<', '>', ':', '"', '|', '?', '*']) {
+                    bail!("Forbidden Windows filename characters in '{file}'");
+                }
+            }
+            Component::CurDir => {}
         }
     }
     if has_prefix && !has_root { bail!("Drive-relative paths are forbidden in '{file}'"); }
-    if trimmed.split(['/', '\\']).any(|seg| seg == "..") { bail!("Path traversal ('..') is forbidden in '{file}'"); }
     Ok(())
+}
+
+fn norm_win_components(p: &Path) -> Vec<String> {
+    let raw = p.display().to_string();
+    let stripped = raw.trim().trim_start_matches(r"\\?\");
+    Path::new(stripped)
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect()
+}
+
+pub fn path_is_within(child: &Path, parent: &Path) -> bool {
+    if let (Ok(cc), Ok(cp)) = (std::fs::canonicalize(child), std::fs::canonicalize(parent)) {
+        let c_segs = norm_win_components(&cc);
+        let p_segs = norm_win_components(&cp);
+        return c_segs.len() >= p_segs.len() && c_segs[..p_segs.len()] == p_segs[..];
+    }
+    let c_segs = norm_win_components(child);
+    let p_segs = norm_win_components(parent);
+    !p_segs.is_empty() && c_segs.len() >= p_segs.len() && c_segs[..p_segs.len()] == p_segs[..]
 }
 
 pub fn resolve_model_file(repo_root: &Path, config: &AppConfig, task_id: Option<&str>, file: &str) -> Result<PathBuf> {
@@ -389,8 +479,14 @@ pub fn resolve_model_file(repo_root: &Path, config: &AppConfig, task_id: Option<
             tdir.join(p),
             repo_root.join(p),
         ];
+        if let Some(hit) = cands.iter().find(|c| c.exists()) {
+            return Ok(hit.clone());
+        }
+        if let Some(cwd_hit) = std::env::current_dir().ok().map(|d| d.join(p)).filter(|c| c.exists()) {
+            return Ok(cwd_hit);
+        }
         let default_idx = usize::from(trimmed.to_ascii_lowercase().ends_with(".slddrw"));
-        return Ok(cands.iter().find(|c| c.exists()).cloned().unwrap_or_else(|| cands[default_idx].clone()));
+        return Ok(cands[default_idx].clone());
     }
     let repo_cand = repo_root.join(p);
     if repo_cand.exists() { return Ok(repo_cand); }
@@ -442,12 +538,37 @@ mod tests {
 
     #[test]
     fn reject_path_traversal_and_drive_relative() {
-        for bad in ["../secret.SLDPRT", "sub\\..\\secret.SLDPRT", "..", "C:relative.SLDPRT", ""] {
+        for bad in [
+            "../secret.SLDPRT",
+            "sub\\..\\secret.SLDPRT",
+            "..",
+            "C:relative.SLDPRT",
+            "",
+            "CON",
+            "con.SLDPRT",
+            "runs/NUL/part.SLDPRT",
+            "COM1.step",
+            "lpt9.slddrw",
+            "part.SLDPRT.",
+            "part.SLDPRT ",
+            "runs/trailing./part.SLDPRT",
+            "runs/trailing /part.SLDPRT",
+            "part.SLDPRT:ads",
+            r"\\.\CON",
+            r"\\.\PhysicalDrive0",
+        ] {
             assert!(validate_path_no_traversal(bad).is_err(), "{bad}");
         }
-        for ok in ["bracket.SLDPRT", "models/bracket.SLDPRT", "D:\\temp\\bracket.SLDPRT"] {
+        for bad_id in ["", "CON", "nul", "COM1", "LPT9", "-leading", "_leading", "a/b", ".."] {
+            assert!(validate_safe_id(bad_id, "id").is_err(), "{bad_id}");
+        }
+        assert_eq!(sanitize_task_stem("CON"), "ext_model_drw");
+        assert_eq!(sanitize_task_stem("com1"), "ext_model_drw");
+        for ok in ["bracket.SLDPRT", "models/bracket.SLDPRT", "./models/bracket.SLDPRT", "D:\\temp\\bracket.SLDPRT", "connector.SLDPRT"] {
             assert!(validate_path_no_traversal(ok).is_ok(), "{ok}");
         }
+        assert!(path_is_within(Path::new(r"d:\Work\runs\demo\models\a.SLDPRT"), Path::new(r"D:\work\RUNS\demo")));
+        assert!(!path_is_within(Path::new(r"D:\Work\runs\demo_other\models\a.SLDPRT"), Path::new(r"D:\Work\runs\demo")));
     }
 
     #[test]

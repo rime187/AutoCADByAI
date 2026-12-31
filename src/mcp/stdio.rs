@@ -10,7 +10,7 @@ pub async fn serve_stdio(state: AppState) -> Result<()> {
 pub async fn serve_stdio_io<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(state: AppState, reader: R, mut writer: W) -> Result<()> {
     let mut lines = BufReader::new(reader).lines();
     while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() { continue; }
         if let Some(resp) = handle_jsonrpc_text(&state, trimmed).await {
             writer.write_all(serde_json::to_string(&resp)?.as_bytes()).await?;

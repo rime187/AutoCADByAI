@@ -4,8 +4,13 @@ runs/
 .cad/
 .scratch/
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.venv/
 ~$*
+swxJRNL.*
+*.tmp.bmp
+*.dwg
 
 # External customer/vendor CAD inputs
 inbox/

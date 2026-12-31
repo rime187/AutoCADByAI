@@ -15,6 +15,7 @@ SW_OPEN_SILENT, SW_OPEN_READONLY, SW_OPEN_OVERRIDE_LIGHTWEIGHT = 1, 2, 64
 SW_SAVE_CURRENT_VERSION, SW_SAVE_OPT_SILENT, SW_SAVE_OPT_COPY, SW_SAVE_OPT_SILENT_COPY = 0, 1, 2, 3
 SW_REBUILD_DONT_ON_ACTIVATION = 1
 SW_PREF_TOGGLE_INPUT_DIM_VAL_ON_CREATE, SW_PREF_TOGGLE_STL_COMPONENTS_INTO_ONE_FILE, SW_PREF_TOGGLE_STEP_EXPORT_FACE_EDGE_PROPS, SW_PREF_TOGGLE_STEP_EXPORT_APPEARANCES, SW_PREF_TOGGLE_AUTO_NORMAL_TO_SKETCH = 10, 72, 397, 787, 477
+SW_PREF_TOGGLE_ALWAYS_USE_DEFAULT_TEMPLATES, SW_PREF_TOGGLE_ENABLE_3D_INTERCONNECT = 111, 691
 SW_PREF_TOGGLE_DXF_MAPPING, SW_PREF_TOGGLE_DXF_DONT_SHOW_MAP = 8, 21
 SW_PREF_TOGGLE_TIFF_SCALE_TO_FIT, SW_PREF_TOGGLE_TIFF_ALL_SHEETS, SW_PREF_TOGGLE_TIFF_USE_SHEET_SIZE = 28, 405, 406
 SW_PREF_INT_UNITS_LINEAR, SW_PREF_INT_STEP_AP = 47, 75
@@ -24,6 +25,7 @@ SW_PREF_INT_DXF_OUTPUT_1TO1_SCALE = SW_PREF_INT_DXF_OUTPUT_NO_SCALE
 SW_PREF_INT_DRAWING_PROJECTION_TYPE = 79
 SW_PREF_DBL_MATE_ANIM_SPEED, SW_PREF_DBL_VIEW_ANIM_SPEED, SW_PREF_DBL_VIEW_TRANS_HIDE_SHOW, SW_PREF_DBL_VIEW_TRANS_ISOLATE = 37, 38, 87, 88
 SW_PREF_DBL_DXF_OUTPUT_SCALE_FACTOR = 79
+SW_PREF_STR_DOC_TEMPLATES, SW_PREF_STR_SHEET_FORMATS = 6, 7
 SW_PREF_STR_DEFAULT_TEMPLATE_PART, SW_PREF_STR_DEFAULT_TEMPLATE_ASSEMBLY, SW_PREF_STR_DEFAULT_TEMPLATE_DRAWING, SW_PREF_STR_BOM_TEMPLATES, SW_LENGTH_UNIT_MM = 8, 9, 10, 22, 0
 SW_END_COND_BLIND, SW_END_COND_THROUGH_ALL, SW_END_COND_MID_PLANE, SW_START_SKETCH_PLANE = 0, 1, 6, 0
 SW_REF_PLANE_DISTANCE, SW_REF_PLANE_OPTION_FLIP = 8, 256
@@ -277,13 +279,17 @@ class DocPool:
         return doc
 
     def flush(self, sw_app: Any = None, task_dir: str | Path | None = None) -> int:
-        scope, closed = (Path(task_dir).resolve() if task_dir else None), 0
-        for k in list(self._entries):
-            if scope is not None:
-                try: Path(k).resolve().relative_to(scope)
-                except ValueError: continue
-            self._evict(k, sw_app); closed += 1
-        return closed
+        scope_norm = norm_path(task_dir) if task_dir else None
+        scope_prefix = (scope_norm + os.sep) if scope_norm else None
+        matched = [
+            k for k in self._entries
+            if scope_norm is None or k == scope_norm or (scope_prefix is not None and k.startswith(scope_prefix))
+        ]
+        # Evict drawings first, then assemblies, then parts so parent document locks release before child parts close
+        matched.sort(key=lambda p: 0 if p.endswith(".slddrw") else (1 if p.endswith(".sldasm") else 2))
+        for k in matched:
+            self._evict(k, sw_app)
+        return len(matched)
 
     def clear_refs(self) -> None: self._entries.clear()
 

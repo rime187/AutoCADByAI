@@ -49,7 +49,7 @@ python -m unittest tests/test_sw_kit.py
    - Two-sided through-all cuts (`cut_thru(dir=0)`) MUST pass `Sd = False` with `swEndCondThroughAll` (`Sd = True` silently fails).
    - Assembly `Xf` uses row-vector convention; `AddMate5` success is `err == 1` (`swAddMateError_NoError == 1`, NOT `0`); always use `ForceRebuild3(True)` (never `False`).
    - Never use `DocumentVisible(False)` for `PartBuilder` sketching, `DrawingDoc` (`.SLDDRW` creation, `GetOutline`, `AutoBalloon5`, `inspect`, or `PDF`/`DXF`/`PNG` export), `InterferenceDetectionManager`, `render`, or `.STL` `SaveAs3` export (safe only for part inspect, `AssemblyBuilder.build_fixed`, and STEP export).
-   - Back up and readback-restore `1:1` DXF export preferences (`.cad/sw_dxf_prefs_orig.json`) alongside STEP/UI preferences.
+   - Back up and readback-restore `1:1` DXF export preferences (`.cad/sw_dxf_prefs_orig.json`) and print-capture PNG preferences (`.cad/sw_img_prefs_orig.json`) alongside STEP/UI preferences.
    - Never attach to or close user SolidWorks windows; use `PID + start_time` verification only.
    - Keep task paths shallow (`<= 222` bytes, hard fail `>= 260` bytes under ANSI CP936 GBK `MAX_PATH`).
 4. **Temporary Script Hygiene**: `cad_run_script` deletes temporary `.py` files immediately on success and retains only `.scratch/last_failed.py` on failure. Always run `cad_finalize` when done to remove `.scratch/` and restore all SolidWorks user preferences.

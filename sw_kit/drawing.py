@@ -1,7 +1,7 @@
 """SolidWorks 2021-2026 2D engineering drawing engine (DrawingBuilder, GB auto-layout/reflow, STEP auto-import, BOM/AutoBalloon, and lossless PDF merger)."""
 from __future__ import annotations
 
-import datetime, math, os, re, zlib
+import datetime, math, os, re, tempfile, zlib
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Sequence
@@ -14,9 +14,7 @@ from .com_safe import (
     call_or_get,
     empty_dispatch,
     ensure_graphics_on,
-    feature_type,
     get_val,
-    iter_features,
     norm_path,
     set_props,
     to_list,
@@ -937,23 +935,57 @@ def import_step_to_native(sw_app: Any, step_path: str | Path, models_dir: str | 
     mdir.mkdir(parents=True, exist_ok=True)
     stem = abs_step.stem if abs_step.stem.isascii() else sanitize_stem(abs_step.stem)
 
-    doc = None
-    import_data = None
-    with suppress(Exception):
-        import_data = call_method(sw_app, "GetImportFileData", str(abs_step))
-        if import_data is not None:
-            with suppress(Exception): import_data.MapConfigurationData = True
-    for arg_str in ("r", ""):
-        err = byref_i4(0)
+    # Temporarily force default templates + disable 3D Interconnect virtual links so multi-part STEP imports silently
+    saved_toggles: list[tuple[int, bool]] = []
+    saved_strs: list[tuple[int, str]] = []
+    for t_key, target_val in (
+        (com_safe.SW_PREF_TOGGLE_ALWAYS_USE_DEFAULT_TEMPLATES, True),
+        (com_safe.SW_PREF_TOGGLE_ENABLE_3D_INTERCONNECT, False),
+    ):
         with suppress(Exception):
-            doc = call_method(sw_app, "LoadFile4", str(abs_step), arg_str, import_data if import_data is not None else empty_dispatch(), err)
-        if doc is not None: break
+            cur = bool(call_method(sw_app, "GetUserPreferenceToggle", t_key))
+            if cur != target_val:
+                call_method(sw_app, "SetUserPreferenceToggle", t_key, target_val)
+                saved_toggles.append((t_key, cur))
+    for s_key, kind in (
+        (com_safe.SW_PREF_STR_DEFAULT_TEMPLATE_PART, "part"),
+        (com_safe.SW_PREF_STR_DEFAULT_TEMPLATE_ASSEMBLY, "assembly"),
+    ):
+        with suppress(Exception):
+            cur_s = str(call_method(sw_app, "GetUserPreferenceStringValue", s_key) or "").strip()
+            if not cur_s or not os.path.isfile(cur_s):
+                resolved_tpl = compat.resolve_default_template(sw_app, kind)
+                if resolved_tpl and os.path.isfile(resolved_tpl):
+                    call_method(sw_app, "SetUserPreferenceStringValue", s_key, resolved_tpl)
+                    saved_strs.append((s_key, cur_s))
 
-    if doc is None:
-        head_txt = abs_step.read_bytes()[:65536].decode("latin-1", errors="ignore")
-        guess_type = com_safe.SW_DOC_ASSEMBLY if "NEXT_ASSEMBLY_USAGE_OCCURRENCE" in head_txt else com_safe.SW_DOC_PART
-        err, warn = byref_i4(0), byref_i4(0)
-        doc = call_method(sw_app, "OpenDoc6", str(abs_step), guess_type, com_safe.SW_OPEN_SILENT, "", err, warn)
+    with suppress(Exception):
+        call_method(sw_app, "SetCurrentWorkingDirectory", str(mdir))
+
+    doc = None
+    try:
+        import_data = None
+        with suppress(Exception):
+            import_data = call_method(sw_app, "GetImportFileData", str(abs_step))
+            if import_data is not None:
+                with suppress(Exception): import_data.MapConfigurationData = True
+        for arg_str in ("r", ""):
+            err = byref_i4(0)
+            with suppress(Exception):
+                doc = call_method(sw_app, "LoadFile4", str(abs_step), arg_str, import_data if import_data is not None else empty_dispatch(), err)
+            if doc is not None: break
+
+        if doc is None:
+            head_txt = abs_step.read_bytes()[:65536].decode("latin-1", errors="ignore")
+            guess_type = com_safe.SW_DOC_ASSEMBLY if "NEXT_ASSEMBLY_USAGE_OCCURRENCE" in head_txt else com_safe.SW_DOC_PART
+            err, warn = byref_i4(0), byref_i4(0)
+            doc = call_method(sw_app, "OpenDoc6", str(abs_step), guess_type, com_safe.SW_OPEN_SILENT, "", err, warn)
+    finally:
+        for s_key, prev_s in reversed(saved_strs):
+            with suppress(Exception): call_method(sw_app, "SetUserPreferenceStringValue", s_key, prev_s)
+        for t_key, prev_b in reversed(saved_toggles):
+            with suppress(Exception): call_method(sw_app, "SetUserPreferenceToggle", t_key, prev_b)
+
     if doc is None:
         raise RuntimeError(f"SolidWorks LoadFile4 / OpenDoc6 failed to import STEP file: {abs_step}")
 
@@ -964,24 +996,86 @@ def import_step_to_native(sw_app: Any, step_path: str | Path, models_dir: str | 
     native_path = mdir / f"{stem}{native_ext}"
 
     with suppress(Exception): call_method(doc, "ForceRebuild3", True)
-    # If assembly STEP created virtual/unsaved child parts, save unique child parts into models_dir so views & pack=true resolve cleanly
+    saved_components: list[str] = []
+    # Save virtual/unsaved/temp-cached child components into models_dir (leaf parts first, then sub-assemblies)
     if is_asm:
+        mdir_norm = norm_path(mdir)
+        mdir_prefix = mdir_norm + os.sep
+        tmp_prefix = norm_path(tempfile.gettempdir()) + os.sep
+        raw_comps: list[tuple[int, int, Any]] = []
         with suppress(Exception):
-            saved_virtual: dict[str, str] = {}
             for idx, comp in enumerate(to_list(call_method(doc, "GetComponents", False)), 1):
-                if bool(get_val(comp, "IsSuppressed")): continue
+                sup = False
+                with suppress(Exception): sup = bool(get_val(comp, "IsSuppressed"))
+                if sup: continue
+                cdoc = None
+                with suppress(Exception): cdoc = get_val(comp, "GetModelDoc2")
+                ctype = com_safe.SW_DOC_PART
+                if cdoc is not None:
+                    with suppress(Exception): ctype = int(get_val(cdoc, "GetType") or com_safe.SW_DOC_PART)
+                # Process leaf parts (0) before sub-assemblies (1)
+                raw_comps.append((1 if ctype == com_safe.SW_DOC_ASSEMBLY else 0, idx, comp))
+        raw_comps.sort(key=lambda it: (it[0], it[1]))
+
+        saved_by_doc_key: dict[str, str] = {}
+        used_targets: set[str] = {norm_path(native_path)}
+        for _, idx, comp in raw_comps:
+            with suppress(Exception):
                 cpath = str(get_val(comp, "GetPathName") or "")
-                if cpath and Path(cpath).is_file(): continue
+                is_virtual = False
+                with suppress(Exception): is_virtual = bool(get_val(comp, "IsVirtual"))
+                cp_norm = norm_path(cpath) if cpath else ""
+                in_mdir = bool(cp_norm) and (cp_norm == mdir_norm or cp_norm.startswith(mdir_prefix))
+                in_os_temp = bool(cp_norm) and cp_norm.startswith(tmp_prefix) and not in_mdir
+                if cpath and os.path.isfile(cpath) and not is_virtual and not in_os_temp:
+                    if cp_norm not in saved_components:
+                        saved_components.append(str(Path(cpath).resolve()))
+                    continue
+
                 cdoc = get_val(comp, "GetModelDoc2")
-                if cdoc is None: continue
-                ctitle = sanitize_stem(Path(str(get_val(cdoc, "GetTitle") or f"part_{idx}")).stem)
-                if ctitle not in saved_virtual:
-                    c_target = mdir / f"{ctitle}.SLDPRT"
-                    saved_virtual[ctitle] = com_safe.save_as(cdoc, c_target, options=com_safe.SW_SAVE_OPT_SILENT, sw_app=sw_app)
+                if cdoc is None and not is_virtual:
+                    continue
+                raw_title = ""
+                if cdoc is not None:
+                    with suppress(Exception): raw_title = str(get_val(cdoc, "GetTitle") or "").strip()
+                if not raw_title:
+                    with suppress(Exception): raw_title = str(get_val(comp, "Name2") or "").split("/")[0].split("-")[0].strip()
+                doc_key = cp_norm or (f"title:{raw_title.lower()}" if raw_title else f"comp:{idx}")
+                if doc_key in saved_by_doc_key:
+                    continue
+
+                ctype = com_safe.SW_DOC_PART
+                if cdoc is not None:
+                    with suppress(Exception): ctype = int(get_val(cdoc, "GetType") or com_safe.SW_DOC_PART)
+                c_ext = ".SLDASM" if ctype == com_safe.SW_DOC_ASSEMBLY else ".SLDPRT"
+                base_stem = sanitize_stem(Path(raw_title or f"part_{idx}").stem.split("^")[0])
+                cand_stem = base_stem
+                suffix_n = 2
+                while norm_path(mdir / f"{cand_stem}{c_ext}") in used_targets:
+                    cand_stem = f"{base_stem[:42]}_{suffix_n}"
+                    suffix_n += 1
+                c_target = mdir / f"{cand_stem}{c_ext}"
+                used_targets.add(norm_path(c_target))
+
+                c_saved: str | None = None
+                if is_virtual:
+                    with suppress(Exception):
+                        if bool(call_method(comp, "SaveVirtualComponent", str(c_target))) and c_target.is_file():
+                            c_saved = str(c_target.resolve())
+                if c_saved is None and cdoc is not None:
+                    c_saved = com_safe.save_as(cdoc, c_target, options=com_safe.SW_SAVE_OPT_SILENT, sw_app=sw_app)
+                if c_saved:
+                    saved_by_doc_key[doc_key] = c_saved
+                    saved_components.append(c_saved)
 
     saved = com_safe.save_as(doc, native_path, options=com_safe.SW_SAVE_OPT_SILENT, sw_app=sw_app)
     com_safe.park_saved_doc(sw_app, doc, saved, close=True, visible=True)
-    return {"native_path": saved, "kind": "assembly" if is_asm else "part", "imported_from_step": True}
+    return {
+        "native_path": saved,
+        "kind": "assembly" if is_asm else "part",
+        "imported_from_step": True,
+        "component_paths": saved_components,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1045,6 +1139,28 @@ class DrawingBuilder:
         self.bom_table: Any = None
         self._slddrt_path: str | None = None
         self._custom_template: str | None = None
+        self._saved_path: str | None = None
+
+    def __enter__(self) -> "DrawingBuilder":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Park (if saved on disk) or close the active DrawingDoc without leaking open handles."""
+        if self.doc is None:
+            return
+        doc = self.doc
+        self.doc = None
+        cur_path = self._saved_path or ""
+        if not cur_path:
+            with suppress(Exception):
+                cur_path = str(get_val(doc, "GetPathName") or "")
+        if cur_path and os.path.isfile(cur_path):
+            com_safe.park_saved_doc(self.sw_app, doc, cur_path, close=True, visible=True)
+        else:
+            com_safe.close_doc(self.sw_app, doc)
 
     def new_drawing(
         self,
@@ -1076,6 +1192,7 @@ class DrawingBuilder:
         self.doc = doc
         self.views.clear()
         self.bom_table = None
+        self._saved_path = None
         with suppress(Exception):
             call_method(doc, "SetUserPreferenceIntegerValue", com_safe.SW_PREF_INT_UNITS_LINEAR, com_safe.SW_LENGTH_UNIT_MM)
         self.configure_sheet(sz, self.scale_pair, first_angle=self.first_angle, drwdot_used=drwdot)
@@ -1154,18 +1271,38 @@ class DrawingBuilder:
         # Propagate scale to existing views during reflow
         ratio = sc_num / sc_den
         for key, v in self.views.items():
-            if key == "detail": continue
+            if key == "detail" or key.startswith("detail_"): continue
             v_ratio = ratio * 0.85 if (key == "iso" and len(self.views) >= 3 and self.bom_table is not None) else ratio
             with suppress(Exception):
                 v.ScaleDecimal = float(v_ratio)
         with suppress(Exception):
             call_method(doc, "ForceRebuild3", False)
 
+    def _resolve_view_ref(self, ref: Any) -> Any | None:
+        """Resolve a view COM object or slot alias ('main'/'front', 'side'/'left'/'right', etc.)."""
+        if ref is None:
+            return None
+        if not isinstance(ref, str):
+            return ref
+        key = ref.strip()
+        low = key.lower()
+        for cand in (
+            key,
+            low,
+            *(("front", "main") if low in ("main", "front") else ()),
+            *(("side", "left", "right") if low in ("side", "left", "right") else ()),
+            *(("iso", "isometric") if low in ("iso", "isometric") else ()),
+        ):
+            if cand in self.views:
+                return self.views[cand]
+        return next((v for k, v in self.views.items() if k != "iso"), None) or next(iter(self.views.values()), None)
+
     def _resolve_view_name(self, model_doc: Any, view_key: str) -> str:
         avail = [str(n) for n in to_list(get_val(model_doc, "GetModelViewNames"))]
         with suppress(Exception):
             return render.resolve_standard_view_from_names(avail, view_key)
-        cands = render.STANDARD_VIEW_CANDIDATES.get("iso" if view_key == "isometric" else view_key, ["*Front"])
+        vk = "iso" if str(view_key).strip().lower() == "isometric" else str(view_key).strip().lower()
+        cands = render.STANDARD_VIEW_CANDIDATES.get(vk, ["*Front"])
         return cands[0]
 
     def place_model_view(
@@ -1181,12 +1318,17 @@ class DrawingBuilder:
     ) -> Any:
         doc = self._require_doc()
         abs_model = str(Path(model_path).resolve())
-        vname = view_key if str(view_key).startswith("*") else (
-            self._resolve_view_name(model_doc, view_key) if model_doc is not None else render.STANDARD_VIEW_CANDIDATES.get(view_key.lower(), ["*Front"])[0]
+        if not os.path.isfile(abs_model):
+            raise FileNotFoundError(f"3D model file not found: {abs_model}")
+        raw_vk = str(view_key).strip()
+        norm_vk = "iso" if raw_vk.lower() == "isometric" else raw_vk.lower()
+        vname = raw_vk if raw_vk.startswith("*") else (
+            self._resolve_view_name(model_doc, norm_vk) if model_doc is not None else render.STANDARD_VIEW_CANDIDATES.get(norm_vk, ["*Front"])[0]
         )
         view = call_method(doc, "CreateDrawViewFromModelView3", abs_model, vname, float(x_mm) * MM, float(y_mm) * MM, 0.0)
-        if view is None and model_doc is not None:
-            for cand in render.STANDARD_VIEW_CANDIDATES.get(view_key.lower(), []):
+        if view is None and not raw_vk.startswith("*"):
+            for cand in render.STANDARD_VIEW_CANDIDATES.get(norm_vk, []):
+                if cand == vname: continue
                 view = call_method(doc, "CreateDrawViewFromModelView3", abs_model, cand, float(x_mm) * MM, float(y_mm) * MM, 0.0)
                 if view is not None: break
         if view is None:
@@ -1196,7 +1338,7 @@ class DrawingBuilder:
         self._apply_view_display_mode(view, display_mode)
         with suppress(Exception):
             view.ScaleDecimal = float(self.scale_pair[0] / self.scale_pair[1])
-        self.views[slot_name or view_key.lower()] = view
+        self.views[slot_name or norm_vk] = view
         return view
 
     def place_unfolded_view(
@@ -1204,19 +1346,23 @@ class DrawingBuilder:
         parent_view: Any,
         x_mm: float,
         y_mm: float,
-        slot_name: str,
+        slot_name: str | None = None,
         display_mode: int = com_safe.SW_DISPLAY_HIDDEN_GREYED,
     ) -> Any:
         doc = self._require_doc()
-        pname = str(get_val(parent_view, "GetName2") or "")
+        resolved_parent = self._resolve_view_ref(parent_view)
+        if resolved_parent is None:
+            raise ValueError(f"Parent view {parent_view!r} not found in DrawingBuilder")
+        pname = str(get_val(resolved_parent, "GetName2") or "")
+        eff_slot = slot_name or f"unfolded_{len(self.views) + 1}"
         call_method(doc, "ClearSelection2", True)
         call_method(get_val(doc, "Extension"), "SelectByID2", pname, "DRAWINGVIEW", 0.0, 0.0, 0.0, False, 0, empty_dispatch(), 0)
         view = call_method(doc, "CreateUnfoldedViewAt3", float(x_mm) * MM, float(y_mm) * MM, 0.0, False)
         call_method(doc, "ClearSelection2", True)
         if view is None:
-            raise RuntimeError(f"CreateUnfoldedViewAt3 returned None for slot={slot_name!r} from parent={pname!r}")
+            raise RuntimeError(f"CreateUnfoldedViewAt3 returned None for slot={eff_slot!r} from parent={pname!r}")
         self._apply_view_display_mode(view, display_mode)
-        self.views[slot_name] = view
+        self.views[eff_slot] = view
         return view
 
     def _apply_view_display_mode(self, view: Any, mode: int) -> None:
@@ -1235,14 +1381,15 @@ class DrawingBuilder:
 
     def add_section_view(
         self,
-        parent_slot: str = "main",
+        parent_slot: str | Any = "main",
         orientation: str = "horizontal",
         offset_mm: float = 0.0,
         label: str = "A",
         place_xy_mm: tuple[float, float] | None = None,
+        slot_name: str | None = None,
     ) -> Any | None:
         doc = self._require_doc()
-        parent = self.views.get(parent_slot) or next(iter(self.views.values()), None)
+        parent = self._resolve_view_ref(parent_slot)
         if parent is None: return None
         pname = str(get_val(parent, "GetName2") or "")
         out = _view_outline_mm(parent)
@@ -1258,14 +1405,18 @@ class DrawingBuilder:
         with suppress(Exception): call_method(doc, "ActivateView", pname)
         sm = get_val(doc, "SketchManager")
         seg = None
-        if str(orientation).strip().lower().startswith("v"):
-            x_cut = (cx_v + float(offset_mm)) * MM
-            seg = call_method(sm, "CreateLine", x_cut, (cy_v - hh) * MM, 0.0, x_cut, (cy_v + hh) * MM, 0.0)
-            default_xy = (out[2] + (out[2] - out[0]) * 0.75 + 24.0, (out[1] + out[3]) * 0.5)
-        else:
-            y_cut = (cy_v + float(offset_mm)) * MM
-            seg = call_method(sm, "CreateLine", (cx_v - hw) * MM, y_cut, 0.0, (cx_v + hw) * MM, y_cut, 0.0)
-            default_xy = ((out[0] + out[2]) * 0.5, out[1] - (out[3] - out[1]) * 0.75 - 24.0)
+        with suppress(Exception): sm.AddToDB = True
+        try:
+            if str(orientation).strip().lower().startswith("v"):
+                x_cut = (cx_v + float(offset_mm)) * MM
+                seg = call_method(sm, "CreateLine", x_cut, (cy_v - hh) * MM, 0.0, x_cut, (cy_v + hh) * MM, 0.0)
+                default_xy = (out[2] + (out[2] - out[0]) * 0.75 + 24.0, (out[1] + out[3]) * 0.5)
+            else:
+                y_cut = (cy_v + float(offset_mm)) * MM
+                seg = call_method(sm, "CreateLine", (cx_v - hw) * MM, y_cut, 0.0, (cx_v + hw) * MM, y_cut, 0.0)
+                default_xy = ((out[0] + out[2]) * 0.5, out[1] - (out[3] - out[1]) * 0.75 - 24.0)
+        finally:
+            with suppress(Exception): sm.AddToDB = False
         if seg is None: return None
         with suppress(Exception): call_method(seg, "Select4", False, empty_dispatch())
         px, py = place_xy_mm if place_xy_mm is not None else default_xy
@@ -1279,20 +1430,22 @@ class DrawingBuilder:
         call_method(doc, "ClearSelection2", True)
         if sec_view is not None:
             self._apply_view_display_mode(sec_view, com_safe.SW_DISPLAY_HIDDEN_GREYED)
-            self.views["section"] = sec_view
+            eff_slot = slot_name or ("section" if "section" not in self.views else f"section_{str(label or len(self.views) + 1).lower()}")
+            self.views[eff_slot] = sec_view
         return sec_view
 
     def add_detail_view(
         self,
-        parent_slot: str = "main",
+        parent_slot: str | Any = "main",
         center_uv_mm: Sequence[float] = (0.0, 0.0),
         radius_mm: float = 12.0,
         scale_factor: float = 2.0,
         label: str = "B",
         place_xy_mm: tuple[float, float] | None = None,
+        slot_name: str | None = None,
     ) -> Any | None:
         doc = self._require_doc()
-        parent = self.views.get(parent_slot) or next(iter(self.views.values()), None)
+        parent = self._resolve_view_ref(parent_slot)
         if parent is None: return None
         pname = str(get_val(parent, "GetName2") or "")
         out = _view_outline_mm(parent)
@@ -1304,7 +1457,11 @@ class DrawingBuilder:
         call_method(doc, "ClearSelection2", True)
         with suppress(Exception): call_method(doc, "ActivateView", pname)
         sm = get_val(doc, "SketchManager")
-        circ = call_method(sm, "CreateCircleByRadius", cx_v * MM, cy_v * MM, 0.0, max(2.0, float(radius_mm)) * MM)
+        with suppress(Exception): sm.AddToDB = True
+        try:
+            circ = call_method(sm, "CreateCircleByRadius", cx_v * MM, cy_v * MM, 0.0, max(2.0, float(radius_mm)) * MM)
+        finally:
+            with suppress(Exception): sm.AddToDB = False
         if circ is None: return None
         with suppress(Exception): call_method(circ, "Select4", False, empty_dispatch())
         px, py = place_xy_mm if place_xy_mm is not None else (out[2] + 45.0, out[1] + 25.0)
@@ -1318,7 +1475,8 @@ class DrawingBuilder:
         call_method(doc, "ClearSelection2", True)
         if det_view is not None:
             self._apply_view_display_mode(det_view, com_safe.SW_DISPLAY_HIDDEN_GREYED)
-            self.views["detail"] = det_view
+            eff_slot = slot_name or ("detail" if "detail" not in self.views else f"detail_{str(label or len(self.views) + 1).lower()}")
+            self.views[eff_slot] = det_view
         return det_view
 
     def insert_centerlines_and_marks(self) -> None:
@@ -1343,10 +1501,12 @@ class DrawingBuilder:
 
     def insert_bom_and_balloons(self, model_doc: Any = None) -> tuple[Any, int]:
         doc = self._require_doc()
-        main_v = self.views.get("main") or next(iter(self.views.values()), None)
+        main_v = self._resolve_view_ref("main")
         if main_v is None: return None, 0
         w_mm, _, _ = SHEET_SPECS_MM[self.sheet_size]
-        bom_tpl = compat.resolve_bom_template(self.sw_app, standard=self.standard)
+        bom_tpl = ""
+        with suppress(Exception):
+            bom_tpl = compat.resolve_bom_template(self.sw_app, standard=self.standard)
         cfg_name = ""
         if model_doc is not None:
             with suppress(Exception):
@@ -1424,13 +1584,18 @@ class DrawingBuilder:
                         if ann is not None: call_method(ann, "SetPosition2", (w_mm - 10.0) * MM, 66.0 * MM, 0.0)
 
             with suppress(Exception): call_method(doc, "ForceRebuild3", False)
+            slot_to_canon: dict[str, str] = {}
             live_sizes: dict[str, tuple[float, float]] = {}
             for key, v in self.views.items():
+                ck = "main" if (key == "front" and "main" not in self.views) else (
+                    "side" if (key in ("left", "right") and "side" not in self.views and "side" not in slot_to_canon.values()) else key
+                )
+                slot_to_canon[key] = ck
                 out = _view_outline_mm(v)
                 if out is not None and (out[2] - out[0]) > 0.1 and (out[3] - out[1]) > 0.1:
-                    live_sizes[key] = (out[2] - out[0], out[3] - out[1])
+                    live_sizes[ck] = (out[2] - out[0], out[3] - out[1])
                 else:
-                    live_sizes[key] = (40.0, 30.0)
+                    live_sizes[ck] = (40.0, 30.0)
 
             lay = solve_sheet_layout_mm(
                 self.sheet_size,
@@ -1442,16 +1607,11 @@ class DrawingBuilder:
                 has_notes=has_notes,
             )
             centers = lay["centers_mm"]
+            canon_to_view = {ck: self.views[sk] for sk, ck in slot_to_canon.items()}
             # Move main view FIRST (aligned Top shifts X and aligned Side shifts Y automatically)
-            if "main" in self.views and "main" in centers:
-                _shift_view_box_center_mm(self.views["main"], centers["main"][0], centers["main"][1])
-            if "top" in self.views and "top" in centers:
-                _shift_view_box_center_mm(self.views["top"], centers["top"][0], centers["top"][1])
-            if "side" in self.views and "side" in centers:
-                _shift_view_box_center_mm(self.views["side"], centers["side"][0], centers["side"][1])
-            for aux_k in ("section", "detail", "iso"):
-                if aux_k in self.views and aux_k in centers:
-                    _shift_view_box_center_mm(self.views[aux_k], centers[aux_k][0], centers[aux_k][1])
+            for ck in ("main", "top", "side", "section", "detail", "iso"):
+                if ck in canon_to_view and ck in centers:
+                    _shift_view_box_center_mm(canon_to_view[ck], centers[ck][0], centers[ck][1])
 
             with suppress(Exception): call_method(doc, "ForceRebuild3", False)
             # Re-verify actual post-move outlines against sheet margins & reserved zones
@@ -1817,8 +1977,8 @@ class DrawingBuilder:
 
     def annotate_smart(
         self,
-        model_doc: Any,
-        geometry_class: str,
+        model_doc: Any = None,
+        geometry_class: str = "prismatic",
         imported_from_step: bool = False,
         step_diameters_mm: Sequence[float] = (),
     ) -> int:
@@ -1834,60 +1994,63 @@ class DrawingBuilder:
 
         dim_cnt, existing_linear_vals, existing_diam_vals = self._clean_and_stagger_dimensions()
         comps = self._visible_components(model_doc, is_asm)
+        main_v = self.views.get("main") or self.views.get("front")
+        top_v = self.views.get("top") or self.views.get("bottom")
+        side_v = self.views.get("side") or self.views.get("left") or self.views.get("right")
 
         # For axisymmetric parts, dimension End view visible circles first so Main view supplements any occluded step diameters
-        if geometry_class == "axisymmetric" and "side" in self.views:
-            g_side_ax = self._collect_view_projected_geometry(self.views["side"], comps)
-            self._add_circle_dims_on_view(self.views["side"], g_side_ax, existing_diam_vals, max_circles=2)
+        if geometry_class == "axisymmetric" and side_v is not None:
+            g_side_ax = self._collect_view_projected_geometry(side_v, comps)
+            self._add_circle_dims_on_view(side_v, g_side_ax, existing_diam_vals, max_circles=2)
 
         # Supplement overall bounding dimensions & B-Rep hole/step diameters
-        if "main" in self.views:
-            g_main = self._collect_view_projected_geometry(self.views["main"], comps)
-            out_m = _view_outline_mm(self.views["main"])
-            sc_m = float(get_val(self.views["main"], "ScaleDecimal") or 1.0)
+        if main_v is not None:
+            g_main = self._collect_view_projected_geometry(main_v, comps)
+            out_m = _view_outline_mm(main_v)
+            sc_m = float(get_val(main_v, "ScaleDecimal") or 1.0)
             if out_m is not None and sc_m > 0:
                 w_model = round((out_m[2] - out_m[0]) / sc_m, 2)
                 h_model = round((out_m[3] - out_m[1]) / sc_m, 2)
                 if not any(abs(w_model - v) <= 0.15 for v in existing_linear_vals):
-                    if self._add_span_dim_on_view(self.views["main"], g_main, horizontal=True, tier=1):
+                    if self._add_span_dim_on_view(main_v, g_main, horizontal=True, tier=1):
                         existing_linear_vals.add(w_model)
                 if geometry_class != "axisymmetric" and not any(abs(h_model - v) <= 0.15 for v in existing_linear_vals):
-                    if self._add_span_dim_on_view(self.views["main"], g_main, horizontal=False, tier=1):
+                    if self._add_span_dim_on_view(main_v, g_main, horizontal=False, tier=1):
                         existing_linear_vals.add(h_model)
             if geometry_class == "axisymmetric":
-                self._add_stepped_shaft_dims(self.views["main"], g_main, existing_linear_vals, existing_diam_vals, target_diameters_mm=step_diameters_mm)
+                self._add_stepped_shaft_dims(main_v, g_main, existing_linear_vals, existing_diam_vals, target_diameters_mm=step_diameters_mm)
             elif not is_asm:
-                self._add_circle_dims_on_view(self.views["main"], g_main, existing_diam_vals, max_circles=3)
+                self._add_circle_dims_on_view(main_v, g_main, existing_diam_vals, max_circles=3)
 
-        if "top" in self.views:
-            g_top = self._collect_view_projected_geometry(self.views["top"], comps)
-            out_t = _view_outline_mm(self.views["top"])
-            sc_t = float(get_val(self.views["top"], "ScaleDecimal") or 1.0)
+        if top_v is not None:
+            g_top = self._collect_view_projected_geometry(top_v, comps)
+            out_t = _view_outline_mm(top_v)
+            sc_t = float(get_val(top_v, "ScaleDecimal") or 1.0)
             if out_t is not None and sc_t > 0:
                 d_model = round((out_t[3] - out_t[1]) / sc_t, 2)
                 if not any(abs(d_model - v) <= 0.15 for v in existing_linear_vals):
-                    if self._add_span_dim_on_view(self.views["top"], g_top, horizontal=False, tier=1):
+                    if self._add_span_dim_on_view(top_v, g_top, horizontal=False, tier=1):
                         existing_linear_vals.add(d_model)
             if not is_asm:
-                self._add_circle_dims_on_view(self.views["top"], g_top, existing_diam_vals, max_circles=3)
+                self._add_circle_dims_on_view(top_v, g_top, existing_diam_vals, max_circles=3)
 
-        if "side" in self.views and geometry_class != "axisymmetric":
-            g_side = self._collect_view_projected_geometry(self.views["side"], comps)
-            out_s = _view_outline_mm(self.views["side"])
-            sc_s = float(get_val(self.views["side"], "ScaleDecimal") or 1.0)
+        if side_v is not None and geometry_class != "axisymmetric":
+            g_side = self._collect_view_projected_geometry(side_v, comps)
+            out_s = _view_outline_mm(side_v)
+            sc_s = float(get_val(side_v, "ScaleDecimal") or 1.0)
             if out_s is not None and sc_s > 0:
                 d_model = round((out_s[2] - out_s[0]) / sc_s, 2)
                 if not any(abs(d_model - v) <= 0.15 for v in existing_linear_vals):
-                    if self._add_span_dim_on_view(self.views["side"], g_side, horizontal=True, tier=1):
+                    if self._add_span_dim_on_view(side_v, g_side, horizontal=True, tier=1):
                         existing_linear_vals.add(d_model)
             if not is_asm:
-                self._add_circle_dims_on_view(self.views["side"], g_side, existing_diam_vals, max_circles=2)
+                self._add_circle_dims_on_view(side_v, g_side, existing_diam_vals, max_circles=2)
 
         dim_cnt, _, _ = self._clean_and_stagger_dimensions()
 
         # Guaranteed fallback for smooth freeform B-Reps with 0 vertices
-        if dim_cnt == 0 and "main" in self.views:
-            mv = self.views["main"]
+        if dim_cnt == 0 and main_v is not None:
+            mv = main_v
             out_m = _view_outline_mm(mv)
             pos_m = _view_pos_mm(mv)
             sc_m = float(get_val(mv, "ScaleDecimal") or 1.0)
@@ -1895,13 +2058,16 @@ class DrawingBuilder:
                 with suppress(Exception):
                     call_method(doc, "ActivateView", str(get_val(mv, "GetName2") or ""))
                     sm = get_val(doc, "SketchManager")
-                    sm.AddToDB = True
                     x0 = ((out_m[0] - pos_m[0]) / sc_m) * MM
                     x1 = ((out_m[2] - pos_m[0]) / sc_m) * MM
                     y0 = ((out_m[1] - pos_m[1]) / sc_m) * MM
-                    p1 = call_method(sm, "CreatePoint", x0, y0, 0.0)
-                    p2 = call_method(sm, "CreatePoint", x1, y0, 0.0)
-                    sm.AddToDB = False
+                    p1 = p2 = None
+                    sm.AddToDB = True
+                    try:
+                        p1 = call_method(sm, "CreatePoint", x0, y0, 0.0)
+                        p2 = call_method(sm, "CreatePoint", x1, y0, 0.0)
+                    finally:
+                        with suppress(Exception): sm.AddToDB = False
                     if p1 is not None and p2 is not None:
                         call_method(p1, "Select4", False, empty_dispatch())
                         call_method(p2, "Select4", True, empty_dispatch())
@@ -1909,6 +2075,8 @@ class DrawingBuilder:
                     call_method(doc, "ClearSelection2", True)
                 dim_cnt, _, _ = self._clean_and_stagger_dimensions()
         return dim_cnt
+
+    auto_dimension = annotate_smart
 
     def _sanitize_bom_table_placeholders(self, comp_stems: Sequence[str] = ()) -> None:
         """Replace any residual template placeholders ('“图样代号”', 'Material <not specified>') in BOM cells."""
@@ -2000,6 +2168,7 @@ class DrawingBuilder:
         }
         if company:
             props_to_set["Company"] = company
+            props_to_set["CompanyName"] = company
             props_to_set["单位"] = company
         # Set on DrawingDoc AND on referenced 3D model_doc (file + active config) so $PRPSHEET Title Block populates cleanly!
         set_props(doc, props_to_set)
@@ -2098,12 +2267,66 @@ class DrawingBuilder:
         call_method(doc, "ClearSelection2", True)
         return note
 
-    def save(self, slddrw_path: str | Path, close: bool = False) -> str:
+    def add_note(self, text: str, x_mm: float = 30.0, y_mm: float = 45.0, height_mm: float = 3.2) -> Any:
+        """Insert a sheet-level leaderless note at (x_mm, y_mm) in mm."""
+        return self._insert_sheet_note(text, (float(x_mm), float(y_mm)), height_mm=height_mm)
+
+    def _resolve_cad_dir(self, cad_dir: str | Path | None = None) -> Path:
+        if cad_dir is not None:
+            return Path(cad_dir).resolve()
+        with suppress(Exception):
+            return (session.find_repo_root() / ".cad").resolve()
+        return (Path(tempfile.gettempdir()) / "sworks_mcp_cad").resolve()
+
+    def _active_src_path(self, fallback_target: Path) -> Path:
+        if self._saved_path:
+            return Path(self._saved_path)
+        if self.doc is not None:
+            with suppress(Exception):
+                if (p := str(get_val(self.doc, "GetPathName") or "").strip()):
+                    return Path(p)
+        return fallback_target.with_suffix(".SLDDRW")
+
+    def export_pdf(self, pdf_path: str | Path, verify: bool = True) -> dict[str, Any]:
+        """Export the active DrawingDoc to a vector PDF with DrawingCheck verification."""
+        doc = self._require_doc()
+        target = Path(pdf_path).resolve()
+        return export.export_drawing_pdf_doc(self.sw_app, doc, self._active_src_path(target), target, verify=verify)
+
+    def export_dxf(self, dxf_path: str | Path, cad_dir: str | Path | None = None, scale_1to1: bool = True, verify: bool = True) -> dict[str, Any]:
+        """Export the active DrawingDoc to a 1:1 DXF with preference backup/restore and DrawingCheck."""
+        doc = self._require_doc()
+        target = Path(dxf_path).resolve()
+        return export.export_drawing_dxf_dwg_doc(
+            self.sw_app, doc, self._active_src_path(target), target,
+            self._resolve_cad_dir(cad_dir), fmt="dxf", dxf_scale_1to1=scale_1to1, verify=verify,
+        )
+
+    def export_dwg(self, dwg_path: str | Path, cad_dir: str | Path | None = None, scale_1to1: bool = True, verify: bool = True) -> dict[str, Any]:
+        """Export the active DrawingDoc to a 1:1 DWG with preference backup/restore and DrawingCheck."""
+        doc = self._require_doc()
+        target = Path(dwg_path).resolve()
+        return export.export_drawing_dxf_dwg_doc(
+            self.sw_app, doc, self._active_src_path(target), target,
+            self._resolve_cad_dir(cad_dir), fmt="dwg", dxf_scale_1to1=scale_1to1, verify=verify,
+        )
+
+    def export_png(self, png_path: str | Path, cad_dir: str | Path | None = None, dpi: int = 200, verify: bool = True) -> dict[str, Any]:
+        """Export the active DrawingDoc to a 200 DPI full-sheet print-capture PNG with DrawingCheck."""
+        doc = self._require_doc()
+        target = Path(png_path).resolve()
+        return export.export_drawing_png_doc(
+            self.sw_app, doc, self._active_src_path(target), target,
+            cdir=self._resolve_cad_dir(cad_dir), dpi=dpi, verify=verify,
+        )
+
+    def save(self, slddrw_path: str | Path, close: bool = True) -> str:
         doc = self._require_doc()
         ensure_graphics_on(doc, self.sw_app)
         with suppress(Exception): call_method(doc, "ForceRebuild3", False)
         with suppress(Exception): call_method(doc, "ViewZoomtofit2")
         saved = com_safe.save_as(doc, slddrw_path, options=com_safe.SW_SAVE_OPT_SILENT, sw_app=self.sw_app)
+        self._saved_path = saved
         if close:
             com_safe.park_saved_doc(self.sw_app, doc, saved, close=True, visible=True)
             self.doc = None
@@ -2439,9 +2662,26 @@ def generate_drawings(
     tdir, cdir = Path(task_dir).resolve(), Path(cad_dir).resolve()
     mode = "spec" if spec is not None else "standalone"
     raw_file = str(file_arg).strip()
-    req_formats = [str(f).strip().lower() for f in (formats or ["slddrw", "pdf", "dxf", "png"]) if str(f).strip()] or ["slddrw", "pdf", "dxf", "png"]
+    default_bundle = ["slddrw", "pdf", "dxf", "png"]
+    caller_explicit_fmts = formats is not None and [str(f).strip().lower() for f in formats if str(f).strip()] != default_bundle
+    req_formats = [str(f).strip().lower() for f in (formats or default_bundle) if str(f).strip()] or list(default_bundle)
     if pack and "pdf" not in req_formats:
         req_formats = [*req_formats, "pdf"]
+
+    def _merge_sd_opts(sd: dict[str, Any]) -> tuple[str, str, list[str]]:
+        did = str(sd["id"])
+        sd_sz = str(sd.get("sheet_size") or "auto")
+        s_sz = sd_sz if (str(sheet_size or "auto").strip().lower() == "auto" and sd_sz.lower() != "auto") else sheet_size
+        sd_fmts = [str(f).strip().lower() for f in (sd.get("formats") or ()) if str(f).strip()]
+        if formats is None and sd_fmts:
+            fmts = list(sd_fmts)
+        elif not caller_explicit_fmts and sd_fmts:
+            fmts = list(dict.fromkeys([*req_formats, *sd_fmts]))
+        else:
+            fmts = list(req_formats)
+        if pack and "pdf" not in fmts:
+            fmts.append("pdf")
+        return did, s_sz, fmts
 
     targets: list[tuple[Path, str | None, str, list[str], bool]] = []  # (model_path, drw_id, sheet_sz, fmts, from_step)
     source_kind = "part"
@@ -2451,28 +2691,30 @@ def generate_drawings(
             raise ValueError("file='all' requires an active spec.json (--spec)")
         source_kind = "all"
         models_dir = (tdir / "models").resolve()
-        spec_drws = spec.get("drawings") or []
+        spec_drws = list(spec.get("drawings") or [])
         if spec_drws:
             for sd in spec_drws:
-                tk = str(sd["target_kind"]).lower()
+                tk = str(sd.get("target_kind", "part")).strip().lower()
                 ext = ".SLDASM" if tk == "assembly" else ".SLDPRT"
                 mp = (models_dir / f"{sd['target_id']}{ext}").resolve()
                 if not mp.is_file():
                     raise FileNotFoundError(f"Target 3D model for drawing '{sd['id']}' not found: {mp}")
-                targets.append((
-                    mp,
-                    str(sd["id"]),
-                    str(sd.get("sheet_size") or sheet_size or "auto"),
-                    [str(f).lower() for f in (sd.get("formats") or req_formats)],
-                    False,
-                ))
+                did, s_sz, fmts = _merge_sd_opts(sd)
+                targets.append((mp, did, s_sz, fmts, False))
         else:
             for pt in spec.get("parts", []):
-                mp = (models_dir / f"{pt['id']}.SLDPRT").resolve()
-                if mp.is_file(): targets.append((mp, str(pt["id"]), sheet_size, req_formats, False))
+                pid = str(pt["id"])
+                mp = (models_dir / f"{pid}.SLDPRT").resolve()
+                if not mp.is_file():
+                    raise FileNotFoundError(f"Declared part model '{pid}' not found for file='all': {mp}")
+                targets.append((mp, pid, sheet_size, list(req_formats), False))
             for asm in spec.get("assemblies", []):
-                mp = (models_dir / f"{asm['id']}.SLDASM").resolve()
-                if mp.is_file(): targets.append((mp, str(asm["id"]), sheet_size, req_formats, False))
+                aid = str(asm["id"])
+                mp = (models_dir / f"{aid}.SLDASM").resolve()
+                if not mp.is_file():
+                    raise FileNotFoundError(f"Declared assembly model '{aid}' not found for file='all': {mp}")
+                targets.append((mp, aid, sheet_size, list(req_formats), False))
+
         if not targets:
             raise FileNotFoundError(f"No built 3D models found in {models_dir} for file='all'")
     else:
@@ -2497,15 +2739,11 @@ def generate_drawings(
 
         drw_id: str | None = native_p.stem
         eff_sheet = sheet_size
-        eff_fmts = req_formats
+        eff_fmts = list(req_formats)
         if spec is not None:
             for sd in (spec.get("drawings") or []):
                 if str(sd.get("target_id", "")).lower() == native_p.stem.lower() or str(sd.get("id", "")).lower() == native_p.stem.lower():
-                    drw_id = str(sd["id"])
-                    if sheet_size == "auto" and sd.get("sheet_size"):
-                        eff_sheet = str(sd["sheet_size"])
-                    if formats is None and sd.get("formats"):
-                        eff_fmts = [str(f).lower() for f in sd["formats"]]
+                    drw_id, eff_sheet, eff_fmts = _merge_sd_opts(sd)
                     break
         targets.append((native_p, drw_id, eff_sheet, eff_fmts, from_step))
 
@@ -2513,9 +2751,12 @@ def generate_drawings(
     pack_pdf_path: str | None = None
 
     for mp, did, s_sz, fmts, f_step in targets:
+        eff_did = str(did or mp.stem).strip()
+        if any(r["id"].lower() == eff_did.lower() and norm_path(r["source_file"]) == norm_path(mp) for r in results):
+            continue
         res = generate_single_drawing(
             sw_app, mp, tdir, cdir,
-            drawing_id=did, standard=standard, projection=projection,
+            drawing_id=eff_did, standard=standard, projection=projection,
             sheet_size=s_sz, scale=scale, template=template,
             views=views, sections=sections, details=details,
             formats=fmts, dxf_scale_1to1=dxf_scale_1to1,

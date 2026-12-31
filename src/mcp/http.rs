@@ -1,7 +1,7 @@
 use crate::mcp::{handle_jsonrpc_text, SERVER_NAME, SERVER_VERSION};
 use crate::tools::AppState;
 use anyhow::Result;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -10,10 +10,13 @@ use serde_json::json;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 
+pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(|| async { (StatusCode::OK, Json(json!({ "status": "ok", "service": SERVER_NAME, "version": SERVER_VERSION }))) }))
         .route("/mcp", post(mcp_post_handler).get(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], "Method Not Allowed: use POST /mcp") }))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
 }
 

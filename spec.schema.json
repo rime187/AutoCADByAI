@@ -15,6 +15,7 @@
         "task_id": {
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+          "not": { "$ref": "#/$defs/windowsReservedDevice" },
           "description": "Safe directory name and MAX_PATH-friendly task identifier."
         },
         "name": {
@@ -73,6 +74,7 @@
           "id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$",
+            "not": { "$ref": "#/$defs/windowsReservedDevice" },
             "description": "File stem for <id>.SLDPRT."
           },
           "name": {
@@ -165,6 +167,7 @@
           "id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$",
+            "not": { "$ref": "#/$defs/windowsReservedDevice" },
             "description": "File stem for <id>.SLDASM."
           },
           "name": {
@@ -181,7 +184,8 @@
               "properties": {
                 "part_id": {
                   "type": "string",
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$"
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$",
+                  "not": { "$ref": "#/$defs/windowsReservedDevice" }
                 },
                 "instance": {
                   "type": "string",
@@ -230,11 +234,13 @@
           "id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$",
+            "not": { "$ref": "#/$defs/windowsReservedDevice" },
             "description": "File stem for <id>.SLDDRW."
           },
           "target_id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$",
+            "not": { "$ref": "#/$defs/windowsReservedDevice" },
             "description": "Target part or assembly id declared in this spec."
           },
           "target_kind": {
@@ -248,6 +254,8 @@
           },
           "formats": {
             "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
             "items": {
               "type": "string",
               "enum": ["slddrw", "pdf", "dxf", "dwg", "png"]
@@ -284,6 +292,10 @@
     }
   },
   "$defs": {
+    "windowsReservedDevice": {
+      "type": "string",
+      "pattern": "^([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])$"
+    },
     "bboxSpec": {
       "type": "object",
       "additionalProperties": false,

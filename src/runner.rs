@@ -125,7 +125,9 @@ impl RunnerPool {
                     None => { guard.unsupported = true; continue; }
                 }
             }
-            let w = guard.live.as_mut().unwrap();
+            let Some(w) = guard.live.as_mut() else {
+                return Err(anyhow!("Python worker unavailable"));
+            };
             let req_id = w.next_id;
             w.next_id += 1;
             let env_map: HashMap<&str, &str> = extra_env.iter().map(|(k, v)| (*k, v.as_str())).collect();

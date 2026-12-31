@@ -1769,5 +1769,776 @@ class TestDrawing2DEngineAndChecks(unittest.TestCase):
                 self.assertTrue(session._prefs_clean(cdir))
 
 
+class TestReleaseAuditHardening(unittest.TestCase):
+    def test_english_only_host_template_sheetformat_and_bom_fallbacks_with_projection_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prog_data = root / "ProgramData"
+            sw_dir = root / "SW2024"
+            tpl_dir = prog_data / "SOLIDWORKS" / "SOLIDWORKS 2024" / "templates"
+            en_sf_dir = prog_data / "SOLIDWORKS" / "SOLIDWORKS 2024" / "lang" / "english" / "sheetformat"
+            en_tut_dir = sw_dir / "lang" / "english" / "tutorial"
+            en_bom_dir = sw_dir / "lang" / "english"
+            for d in (tpl_dir, en_sf_dir, en_tut_dir, en_bom_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # English-only installation: NO gb_a3.drwdot, NO Chinese-Simplified, NO gb-bom-material.sldbomtbt
+            portrait_drwdot = tpl_dir / "a4 - portrait.drwdot"
+            default_drwdot = tpl_dir / "Drawing.drwdot"
+            tutorial_drwdot = en_tut_dir / "tutorial.drwdot"
+            iso_slddrt = en_sf_dir / "a3 - iso.slddrt"
+            ansi_slddrt = en_sf_dir / "a3 - ansi.slddrt"
+            en_bom = en_bom_dir / "bom-standard.sldbomtbt"
+            for f in (portrait_drwdot, default_drwdot, tutorial_drwdot, iso_slddrt, ansi_slddrt, en_bom):
+                f.write_text("stub", encoding="utf-8")
+
+            with (
+                mock.patch.dict(os.environ, {"ProgramData": str(prog_data)}),
+                mock.patch("sw_kit.compat.read_registry_templates", return_value={"part_template": None, "assembly_template": None, "drawing_template": None}),
+            ):
+                # 1. standard="gb" falls back to Drawing.drwdot (preferring non-portrait) + a3 - iso.slddrt + bom-standard.sldbomtbt
+                drwdot, slddrt = compat.resolve_drawing_template_and_format(None, "A3", standard="gb", year=2024, sw_dir=sw_dir)
+                self.assertEqual(Path(drwdot).resolve(), default_drwdot.resolve())
+                self.assertEqual(Path(slddrt).resolve(), iso_slddrt.resolve())
+                bom_path = compat.resolve_bom_template(None, standard="gb", year=2024, sw_dir=sw_dir)
+                self.assertEqual(Path(bom_path).resolve(), en_bom.resolve())
+
+                # 2. If a3 - iso.slddrt and Drawing.drwdot are absent, falls back to tutorial.drwdot + a3 - ansi.slddrt
+                iso_slddrt.unlink()
+                default_drwdot.unlink()
+                portrait_drwdot.unlink()
+                drwdot2, slddrt2 = compat.resolve_drawing_template_and_format(None, "A3", standard="gb", year=2024, sw_dir=sw_dir)
+                self.assertEqual(Path(drwdot2).resolve(), tutorial_drwdot.resolve())
+                self.assertEqual(Path(slddrt2).resolve(), ansi_slddrt.resolve())
+
+                # 3. Verify DrawingBuilder still enforces First-Angle for gb/iso and Third-Angle for ansi via SetupSheet5
+                setup_calls: list[tuple] = []
+                proj_prefs: list[int] = []
+
+                class StubSheet:
+                    def GetName(self) -> str: return "Sheet1"
+                    def GetProperties2(self) -> list[float]: return [8.0, 12.0, 1.0, 1.0, 0.0, 0.42, 0.297]
+                    def SetScale(self, *a) -> bool: return True
+
+                class StubDrwDoc:
+                    def SetUserPreferenceIntegerValue(self, k: int, v: int) -> None:
+                        if k == com_safe.SW_PREF_INT_DRAWING_PROJECTION_TYPE:
+                            proj_prefs.append(int(v))
+                    def GetCurrentSheet(self) -> StubSheet: return StubSheet()
+                    def SetupSheet5(self, *args) -> bool:
+                        setup_calls.append(args)
+                        return True
+                    def ForceRebuild3(self, _top: bool) -> bool: return True
+
+                class StubSwApp:
+                    RevisionNumber = "32.0.0"
+                    GetExecutablePath = str(sw_dir / "SLDWORKS.exe")
+                    def GetUserPreferenceStringValue(self, _k: int) -> str: return ""
+                    def DocumentVisible(self, _v: bool, _t: int) -> None: pass
+                    def NewDocument(self, *_a) -> StubDrwDoc: return StubDrwDoc()
+
+                db_gb = DrawingBuilder(StubSwApp())
+                db_gb.new_drawing(sheet_size="A3", standard="gb", scale="1:2")
+                self.assertEqual(setup_calls[-1][5], True)  # First-Angle enforced despite English ANSI sheetformat fallback!
+                self.assertEqual(proj_prefs[-1], com_safe.SW_FIRST_ANGLE_PROJECTION)
+
+                db_iso = DrawingBuilder(StubSwApp())
+                db_iso.new_drawing(sheet_size="A3", standard="iso", scale="1:1")
+                self.assertEqual(setup_calls[-1][5], True)
+                self.assertEqual(proj_prefs[-1], com_safe.SW_FIRST_ANGLE_PROJECTION)
+
+                db_ansi = DrawingBuilder(StubSwApp())
+                db_ansi.new_drawing(sheet_size="A3", standard="ansi", scale="1:1")
+                self.assertEqual(setup_calls[-1][5], False)  # Third-Angle enforced for ANSI
+                self.assertEqual(proj_prefs[-1], com_safe.SW_THIRD_ANGLE_PROJECTION)
+
+                # 4. Bare install without any .slddrt sheet format returns slddrt=None and SW_TEMPLATE_NONE without crashing
+                ansi_slddrt.unlink()
+                drwdot3, slddrt3 = compat.resolve_drawing_template_and_format(None, "A3", standard="gb", year=2024, sw_dir=sw_dir)
+                self.assertEqual(Path(drwdot3).resolve(), tutorial_drwdot.resolve())
+                self.assertIsNone(slddrt3)
+                db_bare = DrawingBuilder(StubSwApp())
+                db_bare.new_drawing(sheet_size="A3", standard="gb")
+                self.assertEqual(setup_calls[-1][2], com_safe.SW_TEMPLATE_NONE)
+
+    def test_generate_drawings_file_all_iterates_all_parts_and_assemblies_without_pack_duplication(self) -> None:
+        import zlib
+
+        def _mini_pdf(tag: str) -> bytes:
+            st = zlib.compress(f"BT ({tag}) Tj ET".encode("ascii"))
+            body = (
+                b"%PDF-1.4\n"
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 842 595] /Resources << >> >>\nendobj\n"
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n"
+                + f"4 0 obj\n<< /Length {len(st)} /Filter /FlateDecode >>\nstream\n".encode("ascii")
+                + st
+                + b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
+            )
+            return body
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "runs" / "all_demo"
+            mdir = tdir / "models"
+            edir = tdir / "exports"
+            cdir = Path(tmp) / ".cad"
+            mdir.mkdir(parents=True, exist_ok=True)
+            edir.mkdir(parents=True, exist_ok=True)
+
+            p_brk = mdir / "bracket.SLDPRT"
+            p_shf = mdir / "stepped_shaft.SLDPRT"
+            p_asm = mdir / "bracket_shaft_asm.SLDASM"
+            for p in (p_brk, p_shf, p_asm):
+                p.write_text("model", encoding="utf-8")
+
+            # Standard 3D spec without drawings[] (like demo_spec.json)
+            spec_no_drws = {
+                "meta": {"task_id": "all_demo", "name": "AllDemo", "units": "mm", "description": "d"},
+                "parts": [{"id": "bracket"}, {"id": "stepped_shaft"}],
+                "assemblies": [{"id": "bracket_shaft_asm"}],
+            }
+            # Explicit drawings[] contract (e.g., e2e HTTP spec declaring specific drawing targets + extra 'dwg')
+            spec_with_drws = {
+                **spec_no_drws,
+                "drawings": [
+                    {
+                        "id": "bracket",
+                        "target_id": "bracket",
+                        "target_kind": "part",
+                        "sheet_size": "A3",
+                        "formats": ["slddrw", "pdf", "dxf", "dwg", "png"],
+                        "expected": {"min_views": 3},
+                    },
+                    {
+                        "id": "bracket_shaft_asm",
+                        "target_id": "bracket_shaft_asm",
+                        "target_kind": "assembly",
+                        "formats": ["slddrw", "pdf", "dxf", "png"],
+                        "expected": {"min_views": 3, "require_bom": True},
+                    },
+                ],
+            }
+
+            calls: list[tuple[str, list[str], str]] = []
+
+            def _fake_single(_sw_app, model_path, task_dir, _cad_dir, drawing_id=None, sheet_size="auto", formats=None, **_kw):
+                mp = Path(model_path).resolve()
+                did = str(drawing_id or mp.stem)
+                fmts = list(formats or ["slddrw", "pdf", "dxf", "png"])
+                calls.append((did, fmts, str(sheet_size)))
+                pdf_p = Path(task_dir) / "exports" / f"{did}.pdf"
+                pdf_p.write_bytes(_mini_pdf(did))
+                is_asm = mp.suffix.lower() == ".sldasm"
+                return {
+                    "id": did,
+                    "source_file": str(mp),
+                    "kind": "assembly" if is_asm else "part",
+                    "geometry_class": "assembly" if is_asm else "prismatic",
+                    "slddrw_path": str(Path(task_dir) / "drawings" / f"{did}.SLDDRW"),
+                    "sheet_size": "A3",
+                    "scale": "1:1",
+                    "projection": "first_angle",
+                    "standard": "gb",
+                    "reflow_attempts": 0,
+                    "view_count": 4,
+                    "views": [],
+                    "dimension_count": 4,
+                    "balloon_count": 2 if is_asm else 0,
+                    "bom_row_count": 2 if is_asm else 0,
+                    "exports": {f: (str(pdf_p) if f == "pdf" else f"{did}.{f}") for f in fmts},
+                    "drawing_check": {"passed": True, "checks": {}, "issues": []},
+                    "_child_parts": [str(p_brk), str(p_shf)] if is_asm else [],
+                }
+
+            with mock.patch("sw_kit.drawing.generate_single_drawing", side_effect=_fake_single):
+                # Case A: file="all" without drawings[] iterates every part in spec["parts"] and every assembly in spec["assemblies"]
+                res_a = drawing.generate_drawings(object(), "all", tdir, cdir, spec=spec_no_drws, pack=False)
+                self.assertEqual([d["id"] for d in res_a["drawings"]], ["bracket", "stepped_shaft", "bracket_shaft_asm"])
+                self.assertEqual(len(calls), 3)
+
+                # Case B: file="all" + pack=True without drawings[] -> generates all 3 once (0 duplicate child parts!) + 3-page pack_pdf
+                calls.clear()
+                res_b = drawing.generate_drawings(object(), "all", tdir, cdir, spec=spec_no_drws, pack=True)
+                self.assertEqual([d["id"] for d in res_b["drawings"]], ["bracket", "stepped_shaft", "bracket_shaft_asm"])
+                self.assertEqual(len(calls), 3, "pack=True with file='all' must not duplicate already-generated child parts")
+                self.assertIsNotNone(res_b["pack_pdf"])
+                chk_pack = export.verify_pdf_file(res_b["pack_pdf"])
+                self.assertTrue(chk_pack["passed"])
+                self.assertEqual(chk_pack["page_count"], 3)
+
+                # Case C: Explicit drawings[] contract generates declared drawings (2) & honors sheet_size="A3" + extra "dwg"
+                calls.clear()
+                res_c = drawing.generate_drawings(
+                    object(), "all", tdir, cdir, spec=spec_with_drws, pack=False, formats=["slddrw", "pdf", "dxf", "png"]
+                )
+                self.assertEqual([d["id"] for d in res_c["drawings"]], ["bracket", "bracket_shaft_asm"])
+                self.assertEqual(len(calls), 2)
+                self.assertIn("dwg", calls[0][1])
+                self.assertEqual(calls[0][2], "A3")
+                # Caller explicit sheet_size="A2" overrides spec.drawings[].sheet_size
+                calls.clear()
+                drawing.generate_drawings(object(), "all", tdir, cdir, spec=spec_with_drws, sheet_size="A2", pack=False)
+                self.assertEqual(calls[0][2], "A2")
+
+                # Case D: Reverse order [assembly, child_part] in drawings[] with pack=True deduplicates child_part in outer loop
+                calls.clear()
+                rev_spec = {**spec_no_drws, "drawings": list(reversed(spec_with_drws["drawings"]))}
+                res_d = drawing.generate_drawings(object(), "all", tdir, cdir, spec=rev_spec, pack=True)
+                self.assertEqual([d["id"] for d in res_d["drawings"]], ["bracket_shaft_asm", "bracket", "stepped_shaft"])
+                self.assertEqual(len(calls), 3)
+
+                # Case E: CLI runner dispatch with `--file all --spec <spec.json>`
+                calls.clear()
+                spec_path = tdir / "spec.json"
+                spec_path.write_text(json.dumps(spec_no_drws), encoding="utf-8")
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch("sw_kit.session.connect", return_value=(object(), {"pid": 1234})),
+                    mock.patch("sw_kit.session.release_dir", return_value=True),
+                    contextlib.redirect_stdout(out_buf),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc = runner.main([
+                        "drawing", "--config", str(REPO_ROOT / "sworks.json"),
+                        "--file", "all", "--task-dir", str(tdir), "--spec", str(spec_path), "--pack",
+                    ])
+                self.assertEqual(rc, 0)
+                env = json.loads(out_buf.getvalue().strip())
+                self.assertTrue(env["ok"])
+                self.assertEqual([d["id"] for d in env["data"]["drawings"]], ["bracket", "stepped_shaft", "bracket_shaft_asm"])
+
+                # Missing declared model raises FileNotFoundError instead of silently skipping
+                p_shf.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    drawing.generate_drawings(object(), "all", tdir, cdir, spec=spec_no_drws, pack=False)
+
+    def test_drawing_builder_scripted_section_detail_notes_dims_bom_save_and_direct_exports(self) -> None:
+        add_to_db_history: list[bool] = []
+        section_calls: list[tuple] = []
+        detail_calls: list[tuple] = []
+        closed_docs: list[str] = []
+
+        class StubView:
+            def __init__(self, name: str, outline_m: list[float], pos_m: list[float]) -> None:
+                self._name = name
+                self._outline = outline_m
+                self.Position = pos_m
+                self.ScaleDecimal = 1.0
+                self.Angle = 0.0
+            def GetName2(self) -> str: return self._name
+            def GetOutline(self) -> list[float]: return self._outline
+            def SetDisplayMode3(self, *_a) -> bool: return True
+            def AutoInsertCenterMarks2(self, *_a) -> bool: return True
+            def InsertBomTable4(self, *_a) -> object:
+                return type("Tbl", (), {"TotalRowCount": 2, "TotalColumnCount": 3, "GetRowHeight": lambda s, r: 0.008})()
+            def GetFirstDisplayDimension5(self) -> object: return None
+            def ModelToViewTransform(self) -> object:
+                return type("Xf", (), {"ArrayData": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.1, 0.15, 0.0, 1.0, 0.0, 0.0, 0.0]})()
+            def GetVisibleEntities2(self, _comp: object, et: int) -> list:
+                if et == com_safe.SW_VIEW_ENTITY_VERTEX:
+                    v1 = type("V", (), {"GetPoint": lambda s: [0.0, 0.0, 0.0], "Select4": lambda s, app, d: True})()
+                    v2 = type("V", (), {"GetPoint": lambda s: [0.1, 0.08, 0.0], "Select4": lambda s, app, d: True})()
+                    return [v1, v2]
+                return []
+
+        class StubSketchSeg:
+            def Select4(self, _append: bool, _data: object) -> bool: return True
+
+        class StubSketchMgr:
+            def __init__(self) -> None:
+                self._add_to_db = False
+            @property
+            def AddToDB(self) -> bool: return self._add_to_db
+            @AddToDB.setter
+            def AddToDB(self, val: bool) -> None:
+                self._add_to_db = bool(val)
+                add_to_db_history.append(bool(val))
+            def CreateLine(self, *_a) -> StubSketchSeg:
+                assert self._add_to_db, "SketchManager.AddToDB must be True during section line creation"
+                return StubSketchSeg()
+            def CreateCircleByRadius(self, *_a) -> StubSketchSeg:
+                assert self._add_to_db, "SketchManager.AddToDB must be True during detail circle creation"
+                return StubSketchSeg()
+
+        class StubDrwExt:
+            def __init__(self) -> None:
+                self.props: dict[str, str] = {}
+            def SelectByID2(self, *_a) -> bool: return True
+            def CustomPropertyManager(self, _cfg: str) -> object:
+                props = self.props
+                return type("CPM", (), {
+                    "Add3": lambda s, k, t, v, opt: (props.__setitem__(str(k), str(v)) or 0),
+                    "GetNames": lambda s: list(props.keys()),
+                    "Get": lambda s, k: props.get(k, ""),
+                })()
+            def SaveAs3(self, path: str, *_a) -> bool:
+                p = Path(path)
+                if p.suffix.lower() == ".pdf":
+                    p.write_bytes(b"%PDF-1.4\n1 0 obj\n<< /Type /Page >>\nendobj\n%%EOF\n")
+                elif p.suffix.lower() == ".dxf":
+                    p.write_text("0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n", encoding="ascii")
+                elif p.suffix.lower() == ".png":
+                    p.write_bytes(
+                        b"\x89PNG\r\n\x1a\n"
+                        + render._png_chunk(b"IHDR", b"\x00\x00\x00\x10\x00\x00\x00\x10\x08\x02\x00\x00\x00")
+                        + render._png_chunk(b"IDAT", b"\x78\x9c\x63\x00\x00\x00\x01\x00\x01")
+                        + render._png_chunk(b"IEND", b"")
+                    )
+                else:
+                    p.write_bytes(b"SLDDRW_BINARY")
+                return True
+
+        class StubDrwDoc:
+            def __init__(self) -> None:
+                self.Visible = True
+                self._path = ""
+                self.Extension = StubDrwExt()
+                self.SketchManager = StubSketchMgr()
+                self.notes: list[str] = []
+                self._v_idx = 0
+            def GetPathName(self) -> str: return self._path
+            def GetTitle(self) -> str: return Path(self._path).name if self._path else "Draw1"
+            def SetUserPreferenceIntegerValue(self, *_a) -> None: pass
+            def GetCurrentSheet(self) -> object:
+                return type("Sh", (), {
+                    "GetName": lambda s: "Sheet1",
+                    "GetProperties2": lambda s: [8.0, 12.0, 1.0, 1.0, 1.0, 0.42, 0.297],
+                    "SetScale": lambda s, *a: True,
+                })()
+            def SetupSheet5(self, *_a) -> bool: return True
+            def ForceRebuild3(self, _top: bool) -> bool: return True
+            def ClearSelection2(self, _all: bool) -> None: pass
+            def ActivateView(self, _name: str) -> bool: return True
+            def ActivateSheet(self, _name: str) -> bool: return True
+            def ViewZoomtofit2(self) -> None: pass
+            def GraphicsRedraw2(self) -> None: pass
+            def InsertCenterLine2(self) -> None: pass
+            def InsertModelAnnotations3(self, *_a) -> object: return None
+            def AddHorizontalDimension2(self, *_a) -> object: return object()
+            def AddVerticalDimension2(self, *_a) -> object: return object()
+            def CreateAutoBalloonOptions(self) -> object: return type("ABO", (), {})()
+            def AutoBalloon5(self, _opts: object) -> list[object]: return [object(), object()]
+            def EditTemplate(self) -> None: pass
+            def EditSheet(self) -> None: pass
+            def GetFirstView(self) -> object: return None
+            def InsertNote(self, txt: str) -> object:
+                self.notes.append(txt)
+                return type("Nt", (), {
+                    "SetHeight": lambda s, h: None,
+                    "SetTextJustification": lambda s, j: None,
+                    "GetAnnotation": lambda s: type("Ann", (), {"SetLeader3": lambda a, *x: None, "SetPosition2": lambda a, *x: None})(),
+                })()
+            def CreateDrawViewFromModelView3(self, _mp: str, vname: str, x: float, y: float, _z: float) -> object:
+                # Simulate localized Chinese host rejecting '*Front' and accepting '*前视' even when model_doc=None!
+                if vname == "*Front":
+                    return None
+                self._v_idx += 1
+                return StubView(f"Drawing View{self._v_idx}", [x - 0.04, y - 0.03, x + 0.04, y + 0.03], [x, y])
+            def CreateUnfoldedViewAt3(self, x: float, y: float, _z: float, _b: bool) -> object:
+                self._v_idx += 1
+                return StubView(f"Drawing View{self._v_idx}", [x - 0.04, y - 0.025, x + 0.04, y + 0.025], [x, y])
+            def CreateSectionViewAt5(self, x: float, y: float, _z: float, label: str, opts: int, *_a) -> object:
+                section_calls.append((round(x / com_safe.MM, 2), round(y / com_safe.MM, 2), label, opts))
+                self._v_idx += 1
+                return StubView(f"Section View {label}", [x - 0.03, y - 0.03, x + 0.03, y + 0.03], [x, y])
+            def CreateDetailViewAt4(self, x: float, y: float, _z: float, _style: int, d_num: float, d_den: float, label: str, *_a) -> object:
+                detail_calls.append((round(x / com_safe.MM, 2), round(y / com_safe.MM, 2), d_num, d_den, label))
+                self._v_idx += 1
+                return StubView(f"Detail View {label}", [x - 0.025, y - 0.025, x + 0.025, y + 0.025], [x, y])
+
+        class StubApp:
+            def __init__(self) -> None:
+                self.ActiveDoc: StubDrwDoc | None = None
+                self.ints = {
+                    com_safe.SW_PREF_INT_DXF_OUTPUT_NO_SCALE: 0,
+                    com_safe.SW_PREF_INT_DXF_VERSION: 7,
+                    com_safe.SW_PREF_INT_DXF_MULTI_SHEET_OPTION: 0,
+                    com_safe.SW_PREF_INT_TIFF_SCREEN_OR_PRINT: 0,
+                    com_safe.SW_PREF_INT_TIFF_IMAGE_TYPE: 1,
+                    com_safe.SW_PREF_INT_TIFF_PRINT_DPI: 200,
+                }
+                self.doubles = {com_safe.SW_PREF_DBL_DXF_OUTPUT_SCALE_FACTOR: 1.0}
+                self.toggles = {
+                    com_safe.SW_PREF_TOGGLE_DXF_DONT_SHOW_MAP: False,
+                    com_safe.SW_PREF_TOGGLE_DXF_MAPPING: False,
+                    com_safe.SW_PREF_TOGGLE_TIFF_USE_SHEET_SIZE: False,
+                    com_safe.SW_PREF_TOGGLE_TIFF_SCALE_TO_FIT: False,
+                    com_safe.SW_PREF_TOGGLE_TIFF_ALL_SHEETS: False,
+                }
+            def DocumentVisible(self, *_a) -> None: pass
+            def NewDocument(self, *_a) -> StubDrwDoc:
+                self.ActiveDoc = StubDrwDoc()
+                return self.ActiveDoc
+            def ActivateDoc3(self, *_a) -> object: return self.ActiveDoc
+            def GetExportFileData(self, *_a) -> object: return None
+            def GetUserPreferenceIntegerValue(self, k: int) -> int: return self.ints[k]
+            def SetUserPreferenceIntegerValue(self, k: int, v: int) -> None: self.ints[k] = int(v)
+            def GetUserPreferenceDoubleValue(self, k: int) -> float: return self.doubles[k]
+            def SetUserPreferenceDoubleValue(self, k: int, v: float) -> None: self.doubles[k] = float(v)
+            def GetUserPreferenceToggle(self, k: int) -> bool: return self.toggles[k]
+            def SetUserPreferenceToggle(self, k: int, v: bool) -> None: self.toggles[k] = bool(v)
+            def CloseDoc(self, name: str) -> None: closed_docs.append(name)
+            def GetOpenDocumentByName(self, _p: str) -> object: return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            cdir = tdir / ".cad"
+            part_path = tdir / "bracket.SLDPRT"
+            part_path.write_bytes(b"PART")
+            drw_dot = tdir / "gb_a3.drwdot"
+            drw_dot.write_text("tpl", encoding="utf-8")
+            bom_tbt = tdir / "gb-bom.sldbomtbt"
+            bom_tbt.write_text("bom", encoding="utf-8")
+            out_drw = tdir / "drawings" / "bracket.SLDDRW"
+
+            app = StubApp()
+            pool = com_safe.DocPool(max_docs=4)
+            com_safe.set_warm_pool(pool)
+            try:
+                with (
+                    mock.patch("sw_kit.compat.resolve_drawing_template_and_format", return_value=(str(drw_dot), None)),
+                    mock.patch("sw_kit.compat.resolve_bom_template", return_value=str(bom_tbt)),
+                ):
+                    with DrawingBuilder(app) as db:
+                        db.new_drawing(sheet_size="A3", standard="gb", scale=(1, 1))
+                        v_main = db.place_model_view(part_path, "front", 115.0, 195.0, slot_name="front")
+                        db.place_unfolded_view("front", 115.0, 95.0, slot_name="top")
+                        db.place_model_view(part_path, "isometric", 335.0, 215.0, slot_name="iso")
+                        sec_a = db.add_section_view("front", orientation="vertical", offset_mm=0.0, label="A")
+                        sec_c = db.add_section_view(v_main, orientation="horizontal", offset_mm=4.0, label="C")
+                        det_b = db.add_detail_view("front", center_uv_mm=(0.0, 15.0), radius_mm=12.0, scale_factor=2.0, label="B")
+                        self.assertIsNotNone(sec_a)
+                        self.assertIsNotNone(sec_c)
+                        self.assertIsNotNone(det_b)
+                        self.assertIn("section", db.views)
+                        self.assertIn("section_c", db.views)
+                        self.assertIn("detail", db.views)
+
+                        db.auto_dimension()
+                        tbl, n_bal = db.insert_bom_and_balloons()
+                        self.assertIsNotNone(tbl)
+                        self.assertEqual(n_bal, 2)
+                        db.populate_title_block_and_notes(
+                            stem="bracket",
+                            is_assembly=False,
+                            title_block={"title": "支架总成", "material": "6061-T6", "company": "TestCorp"},
+                            notes=["1. 未注公差按 GB/T 1804-m 执行。"],
+                        )
+                        db.add_note("检验章: PASS", x_mm=40.0, y_mm=20.0)
+
+                        # Save keeping doc open for direct PDF/DXF/PNG export, then exit context manager -> auto-parks in DocPool!
+                        saved = db.save(out_drw, close=False)
+                        app.ActiveDoc._path = saved
+                        self.assertTrue(db.export_pdf(tdir / "exports" / "bracket.pdf")["drawing_check"]["passed"])
+                        self.assertTrue(db.export_dxf(tdir / "exports" / "bracket.dxf", cad_dir=cdir)["drawing_check"]["passed"])
+                        self.assertTrue(db.export_png(tdir / "images" / "bracket_drw.png", cad_dir=cdir)["drawing_check"]["passed"])
+
+                    # Context manager exit parked the saved .SLDDRW in warm DocPool and cleared db.doc
+                    self.assertIsNone(db.doc)
+                    self.assertEqual(len(pool._entries), 1)
+                    self.assertEqual(pool.flush(app, task_dir=tdir), 1)
+                    self.assertIn("bracket.SLDDRW", closed_docs)
+                    self.assertTrue(session._prefs_clean(cdir))
+            finally:
+                com_safe.set_warm_pool(None)
+
+        self.assertEqual(len(section_calls), 2)
+        self.assertEqual(section_calls[0][2], "A")
+        self.assertEqual(section_calls[1][2], "C")
+        self.assertEqual(len(detail_calls), 1)
+        self.assertEqual((detail_calls[0][2], detail_calls[0][3], detail_calls[0][4]), (2.0, 1.0, "B"))
+        self.assertEqual(add_to_db_history, [True, False] * 4)
+        self.assertFalse(app.ActiveDoc.SketchManager.AddToDB)
+
+    def test_import_step_to_native_multipart_assembly_virtual_non_ascii_and_subassembly(self) -> None:
+        saved_order: list[str] = []
+        cwd_set: list[str] = []
+
+        class FakeChildDoc:
+            def __init__(self, title: str, doc_type: int = com_safe.SW_DOC_PART) -> None:
+                self._title = title
+                self._type = doc_type
+                self.Visible = True
+                self.Extension = type("E", (), {
+                    "SaveAs3": lambda s, path, *a: (saved_order.append(Path(path).name), Path(path).write_bytes(b"NATIVE"), True)[2]
+                })()
+            def GetTitle(self) -> str: return self._title
+            def GetType(self) -> int: return self._type
+            def GetPathName(self) -> str: return ""
+
+        class FakeComp:
+            def __init__(self, name: str, cdoc: FakeChildDoc | None, path: str = "", virtual: bool = False) -> None:
+                self.Name2 = name
+                self._cdoc = cdoc
+                self._path = path
+                self.IsVirtual = virtual
+                self.IsSuppressed = False
+            def GetPathName(self) -> str: return self._path
+            def GetModelDoc2(self) -> FakeChildDoc | None: return self._cdoc
+            def SaveVirtualComponent(self, target: str) -> bool:
+                saved_order.append(Path(target).name)
+                Path(target).write_bytes(b"VIRTUAL_SAVED")
+                return True
+
+        doc_bracket = FakeChildDoc("bracket", com_safe.SW_DOC_PART)
+        doc_cn_1 = FakeChildDoc("腔体", com_safe.SW_DOC_PART)
+        doc_cn_2 = FakeChildDoc("转轴", com_safe.SW_DOC_PART)
+        doc_sub_asm = FakeChildDoc("sub_unit", com_safe.SW_DOC_ASSEMBLY)
+
+        # Put sub-assembly BEFORE leaf parts in GetComponents(False) to verify leaf-first sorting!
+        comps = [
+            FakeComp("sub_unit-1", doc_sub_asm),
+            FakeComp("bracket-1", doc_bracket),
+            FakeComp("bracket-2", doc_bracket),  # Second instance of same ModelDoc2 -> must NOT duplicate save!
+            FakeComp("腔体-1", doc_cn_1),         # Non-ASCII #1 -> imported_model.SLDPRT
+            FakeComp("转轴-1", doc_cn_2),         # Non-ASCII #2 -> imported_model_2.SLDPRT (distinct!)
+            FakeComp("vpin^asm-1", None, virtual=True),  # Virtual component -> SaveVirtualComponent
+        ]
+
+        class FakeImportedAsmDoc:
+            Visible = True
+            def __init__(self) -> None:
+                self.Extension = type("E", (), {
+                    "SaveAs3": lambda s, path, *a: (saved_order.append(Path(path).name), Path(path).write_bytes(b"ASM_SAVED"), True)[2]
+                })()
+            def GetType(self) -> int: return com_safe.SW_DOC_ASSEMBLY
+            def GetPathName(self) -> str: return ""
+            def GetTitle(self) -> str: return "bracket_shaft_asm"
+            def ForceRebuild3(self, _top: bool) -> bool: return True
+            def GetComponents(self, _top_only: bool) -> list[FakeComp]: return comps
+
+        class FakeImportSwApp:
+            def __init__(self, asm_doc: FakeImportedAsmDoc, tpl_file: str) -> None:
+                self.asm_doc = asm_doc
+                self.ActiveDoc = asm_doc
+                self.toggles = {
+                    com_safe.SW_PREF_TOGGLE_ALWAYS_USE_DEFAULT_TEMPLATES: False,
+                    com_safe.SW_PREF_TOGGLE_ENABLE_3D_INTERCONNECT: True,
+                }
+                self.strs = {
+                    com_safe.SW_PREF_STR_DEFAULT_TEMPLATE_PART: tpl_file,
+                    com_safe.SW_PREF_STR_DEFAULT_TEMPLATE_ASSEMBLY: tpl_file,
+                }
+                self.load_toggles_snapshot: dict[int, bool] = {}
+            def GetUserPreferenceToggle(self, k: int) -> bool: return self.toggles[k]
+            def SetUserPreferenceToggle(self, k: int, v: bool) -> None: self.toggles[k] = bool(v)
+            def GetUserPreferenceStringValue(self, k: int) -> str: return self.strs.get(k, "")
+            def SetUserPreferenceStringValue(self, k: int, v: str) -> None: self.strs[k] = str(v)
+            def SetCurrentWorkingDirectory(self, d: str) -> bool: cwd_set.append(d); return True
+            def GetImportFileData(self, _p: str) -> object: return type("IFD", (), {"MapConfigurationData": False})()
+            def LoadFile4(self, *_a) -> FakeImportedAsmDoc:
+                self.load_toggles_snapshot = dict(self.toggles)
+                return self.asm_doc
+            def ActivateDoc3(self, *_a) -> object: return self.ActiveDoc
+            def CloseDoc(self, *_a) -> None: pass
+            def GetOpenDocumentByName(self, *_a) -> object: return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            step_file = tdir / "bracket_shaft_asm.step"
+            step_file.write_text("ISO-10303-21;\nNEXT_ASSEMBLY_USAGE_OCCURRENCE();\nEND-ISO-10303-21;\n", encoding="ascii")
+            tpl_dummy = tdir / "default.prtdot"
+            tpl_dummy.write_text("tpl", encoding="utf-8")
+            models_dir = tdir / "models"
+
+            app = FakeImportSwApp(FakeImportedAsmDoc(), str(tpl_dummy))
+            with mock.patch("sw_kit.com_safe.activate_doc", return_value=None):
+                imp = drawing.import_step_to_native(app, step_file, models_dir)
+
+            self.assertEqual(imp["kind"], "assembly")
+            self.assertTrue(imp["imported_from_step"])
+            self.assertEqual(Path(imp["native_path"]).resolve(), (models_dir / "bracket_shaft_asm.SLDASM").resolve())
+            self.assertEqual(cwd_set, [str(models_dir.resolve())])
+
+            # During LoadFile4: default templates forced ON and 3D Interconnect forced OFF; both restored afterwards!
+            self.assertEqual(app.load_toggles_snapshot[com_safe.SW_PREF_TOGGLE_ALWAYS_USE_DEFAULT_TEMPLATES], True)
+            self.assertEqual(app.load_toggles_snapshot[com_safe.SW_PREF_TOGGLE_ENABLE_3D_INTERCONNECT], False)
+            self.assertEqual(app.toggles[com_safe.SW_PREF_TOGGLE_ALWAYS_USE_DEFAULT_TEMPLATES], False)
+            self.assertEqual(app.toggles[com_safe.SW_PREF_TOGGLE_ENABLE_3D_INTERCONNECT], True)
+
+            # Leaf parts saved first (bracket once, 2 distinct non-ASCII parts, 1 virtual part), then sub-assembly, then top assembly!
+            self.assertEqual(
+                saved_order,
+                [
+                    "bracket.SLDPRT",
+                    "imported_model.SLDPRT",
+                    "imported_model_2.SLDPRT",
+                    "vpin.SLDPRT",
+                    "sub_unit.SLDASM",
+                    "bracket_shaft_asm.SLDASM",
+                ],
+            )
+
+    def test_doc_pool_flush_and_close_task_docs_evict_slddrw_first_and_restore_all_5_prefs_resilience(self) -> None:
+        close_order: list[str] = []
+
+        class OpenDocStub:
+            def __init__(self, path: str, nxt: object = None) -> None:
+                self._path = path
+                self._nxt = nxt
+                self.Visible = True
+            def GetPathName(self) -> str: return self._path
+            def GetTitle(self) -> str: return Path(self._path).name
+            def GetNext(self) -> object: return self._nxt
+
+        class FlushAppStub:
+            def __init__(self, first_doc: object = None) -> None:
+                self._first = first_doc
+            def GetFirstDocument(self) -> object: return self._first
+            def CloseDoc(self, name: str) -> None: close_order.append(name)
+            def GetOpenDocumentByName(self, _p: str) -> object: return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t1 = Path(tmp) / "runs" / "task_alpha"
+            t2 = Path(tmp) / "runs" / "task_beta"
+            (t1 / "models").mkdir(parents=True)
+            (t1 / "drawings").mkdir(parents=True)
+            (t2 / "drawings").mkdir(parents=True)
+
+            p_prt = t1 / "models" / "bracket.SLDPRT"
+            p_asm = t1 / "models" / "asm.SLDASM"
+            p_drw = t1 / "drawings" / "asm.SLDDRW"
+            p_other = t2 / "drawings" / "other.SLDDRW"
+            for p in (p_prt, p_asm, p_drw, p_other):
+                p.write_text("x", encoding="utf-8")
+
+            # 1. DocPool.flush evicts .SLDDRW first, .SLDASM second, .SLDPRT third, and leaves other tasks untouched
+            app = FlushAppStub()
+            pool = com_safe.DocPool(max_docs=8)
+            pool.park(app, OpenDocStub(str(p_prt)), str(p_prt))
+            pool.park(app, OpenDocStub(str(p_asm)), str(p_asm))
+            pool.park(app, OpenDocStub(str(p_drw)), str(p_drw))
+            pool.park(app, OpenDocStub(str(p_other)), str(p_other))
+
+            flushed = pool.flush(app, task_dir=str(t1).lower())  # Case-insensitive Windows path match
+            self.assertEqual(flushed, 3)
+            self.assertEqual(close_order, ["asm.SLDDRW", "asm.SLDASM", "bracket.SLDPRT"])
+            self.assertEqual(len(pool._entries), 1)
+
+            # 2. session.close_task_docs ALSO closes .SLDDRW -> .SLDASM -> .SLDPRT in reverse-dependency order
+            close_order.clear()
+            d4 = OpenDocStub(str(p_other), None)
+            d3 = OpenDocStub(str(p_drw), d4)
+            d2 = OpenDocStub(str(p_asm), d3)
+            d1 = OpenDocStub(str(p_prt).upper(), d2)
+            app2 = FlushAppStub(first_doc=d1)
+            closed_cnt = session.close_task_docs(app2, task_dir=t1)
+            self.assertEqual(closed_cnt, 3)
+            self.assertEqual(close_order, ["asm.SLDDRW", "asm.SLDASM", "BRACKET.SLDPRT"])
+
+            # 3. restore_all_prefs continues through all 5 backups even when 1 fails readback
+            cdir = Path(tmp) / ".cad"
+            cdir.mkdir(parents=True)
+
+            class All5PrefsApp:
+                def __init__(self) -> None:
+                    self.ints = {
+                        com_safe.SW_PREF_INT_STEP_AP: 214,
+                        com_safe.SW_PREF_INT_DXF_OUTPUT_NO_SCALE: 1,
+                        com_safe.SW_PREF_INT_DXF_VERSION: 7,
+                        com_safe.SW_PREF_INT_DXF_MULTI_SHEET_OPTION: 0,
+                        com_safe.SW_PREF_INT_TIFF_SCREEN_OR_PRINT: 1,
+                        com_safe.SW_PREF_INT_TIFF_IMAGE_TYPE: 1,
+                        com_safe.SW_PREF_INT_TIFF_PRINT_DPI: 200,
+                    }
+                    self.doubles = {
+                        com_safe.SW_PREF_DBL_DXF_OUTPUT_SCALE_FACTOR: 1.0,
+                        com_safe.SW_PREF_DBL_VIEW_ANIM_SPEED: 0.0,
+                        com_safe.SW_PREF_DBL_MATE_ANIM_SPEED: 0.0,
+                        com_safe.SW_PREF_DBL_VIEW_TRANS_HIDE_SHOW: 0.0,
+                        com_safe.SW_PREF_DBL_VIEW_TRANS_ISOLATE: 0.0,
+                    }
+                    self.toggles = {
+                        com_safe.SW_PREF_TOGGLE_INPUT_DIM_VAL_ON_CREATE: False,
+                        com_safe.SW_PREF_TOGGLE_STEP_EXPORT_FACE_EDGE_PROPS: True,
+                        com_safe.SW_PREF_TOGGLE_STEP_EXPORT_APPEARANCES: True,
+                        com_safe.SW_PREF_TOGGLE_DXF_DONT_SHOW_MAP: True,
+                        com_safe.SW_PREF_TOGGLE_DXF_MAPPING: False,
+                        com_safe.SW_PREF_TOGGLE_TIFF_USE_SHEET_SIZE: True,
+                        com_safe.SW_PREF_TOGGLE_TIFF_SCALE_TO_FIT: True,
+                        com_safe.SW_PREF_TOGGLE_TIFF_ALL_SHEETS: False,
+                        com_safe.SW_PREF_TOGGLE_AUTO_NORMAL_TO_SKETCH: False,
+                    }
+                    self.fail_step_ap = True
+
+                def GetUserPreferenceIntegerValue(self, k: int) -> int:
+                    if self.fail_step_ap and k == com_safe.SW_PREF_INT_STEP_AP:
+                        return 999
+                    return self.ints[k]
+                def SetUserPreferenceIntegerValue(self, k: int, v: int) -> None: self.ints[k] = int(v)
+                def GetUserPreferenceDoubleValue(self, k: int) -> float: return self.doubles[k]
+                def SetUserPreferenceDoubleValue(self, k: int, v: float) -> None: self.doubles[k] = float(v)
+                def GetUserPreferenceToggle(self, k: int) -> bool: return self.toggles[k]
+                def SetUserPreferenceToggle(self, k: int, v: bool) -> None: self.toggles[k] = bool(v)
+
+            papp = All5PrefsApp()
+            (cdir / "sw_pref_orig.txt").write_text("True", encoding="utf-8")
+            (cdir / "sw_export_prefs_orig.json").write_text(json.dumps([203, False, False]), encoding="utf-8")
+            (cdir / "sw_dxf_prefs_orig.json").write_text(json.dumps([0, 2.0, 4, 2, False, True]), encoding="utf-8")
+            (cdir / "sw_img_prefs_orig.json").write_text(json.dumps([0, 1, 300, False, False, True]), encoding="utf-8")
+            (cdir / "sw_anim_prefs_orig.json").write_text(json.dumps([True, 0.5, 0.5, 0.2, 0.25]), encoding="utf-8")
+
+            with self.assertRaises(RuntimeError) as ctx:
+                session.restore_all_prefs(papp, cdir)
+            self.assertIn("STEP export preferences", str(ctx.exception))
+            # The 4 non-failing preference backups MUST be restored and deleted even though STEP export failed!
+            self.assertFalse((cdir / "sw_pref_orig.txt").exists())
+            self.assertTrue((cdir / "sw_export_prefs_orig.json").is_file())
+            self.assertFalse((cdir / "sw_dxf_prefs_orig.json").exists())
+            self.assertFalse((cdir / "sw_img_prefs_orig.json").exists())
+            self.assertFalse((cdir / "sw_anim_prefs_orig.json").exists())
+            self.assertTrue(papp.toggles[com_safe.SW_PREF_TOGGLE_INPUT_DIM_VAL_ON_CREATE])
+            self.assertEqual(papp.ints[com_safe.SW_PREF_INT_TIFF_PRINT_DPI], 300)
+            self.assertAlmostEqual(papp.doubles[com_safe.SW_PREF_DBL_VIEW_ANIM_SPEED], 0.5)
+
+            # Fix STEP readback -> final restore cleans the last file
+            papp.fail_step_ap = False
+            self.assertTrue(session.restore_all_prefs(papp, cdir))
+            self.assertTrue(session._prefs_clean(cdir))
+
+    def test_unicode_chinese_paths_notes_and_worker_cli_pure_ascii_stdout(self) -> None:
+        cfg_path = REPO_ROOT / "sworks.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            cn_dir = Path(tmp) / "中文任务_⌀20"
+            cn_dir.mkdir(parents=True)
+            spec_file = cn_dir / "spec.json"
+            spec_file.write_text(
+                json.dumps({"meta": {"task_id": "cn_t1", "name": "支架总成 ⌀20", "units": "mm", "description": "中文说明"}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            script_file = cn_dir / "build_中文.py"
+            script_file.write_text(
+                "from pathlib import Path\n"
+                "print('日志输出: 技术要求 4x ⌀8 孔, 材料 45钢')\n"
+                "(Path(drawings_dir) / '支架_drw.SLDDRW').write_bytes(b'DRW')\n",
+                encoding="utf-8",
+            )
+            reqs = [
+                {
+                    "id": 1,
+                    "argv": [
+                        "run-script", "--config", str(cfg_path), "--kind", "drawing",
+                        "--script", str(script_file), "--task-dir", str(cn_dir), "--spec", str(spec_file),
+                    ],
+                },
+                {"id": 2, "argv": ["__exit__"]},
+            ]
+            fake_in = io.StringIO("\n".join(json.dumps(r, ensure_ascii=False) for r in reqs) + "\n")
+            fake_out = io.StringIO()
+            with (
+                mock.patch("sw_kit.session.connect", return_value=(object(), {"pid": 7777, "creation_filetime": "999"})),
+                mock.patch("sw_kit.session.release_dir", return_value=True),
+                mock.patch("sw_kit.session.read_pid_record", return_value=None),
+            ):
+                rc = runner.run_worker(stdin=fake_in, stdout=fake_out)
+            self.assertEqual(rc, 0)
+            lines = [ln for ln in fake_out.getvalue().splitlines() if ln.strip()]
+            self.assertTrue(all(ord(c) < 128 for ln in lines for c in ln), "Worker stdout must be 100% pure ASCII")
+            resp = json.loads(lines[1])
+            self.assertTrue(resp["ok"])
+            self.assertIn("4x ⌀8", resp["stderr"])
+            self.assertTrue(resp["data"]["outputs"][0].endswith("支架_drw.SLDDRW"))
+
+
 if __name__ == "__main__":
     unittest.main()

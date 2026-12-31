@@ -17,7 +17,7 @@ use tools::{
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(name = "sworks-mcp", version, about = "SolidWorks 2021-2026 MCP server (Stdio/HTTP) and CLI")]
+#[command(name = "sworks-mcp", version, about = "Spec-First SolidWorks 2021-2026 3D & 2D CAD MCP server (Stdio/HTTP) and CLI")]
 struct Cli {
     #[arg(long, value_name = "ADDR")]
     http: Option<String>,

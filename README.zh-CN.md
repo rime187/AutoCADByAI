@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-  <a href="https://github.com/rime187/sworks-mcp/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/Release-v0.1.0-orange.svg" alt="Release v0.1.0" /></a>
+  <a href="https://github.com/rime187/sworks-mcp/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Release-v0.2.0-orange.svg" alt="Release v0.2.0" /></a>
   <img src="https://img.shields.io/badge/SolidWorks-2021--2026-red.svg" alt="SolidWorks 2021-2026" />
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg" alt="Platform: Windows x64" />
   <img src="https://img.shields.io/badge/MCP-Stdio%20%7C%20Streamable%20HTTP-22C55E.svg" alt="MCP: Stdio | Streamable HTTP" />
@@ -82,7 +82,7 @@
    git clone https://github.com/rime187/sworks-mcp.git
    cd sworks-mcp
    ```
-2. 从 [GitHub Releases](https://github.com/rime187/sworks-mcp/releases/latest) 下载 `sworks-mcp-v0.1.0-windows-x86_64.exe`，放到 `target\release\sworks-mcp.exe`。
+2. 从 [GitHub Releases](https://github.com/rime187/sworks-mcp/releases/latest) 下载 `sworks-mcp-v0.2.0-windows-x86_64.exe`，放到 `target\release\sworks-mcp.exe`。
 3. 运行环境自检：
    ```powershell
    .\target\release\sworks-mcp.exe doctor
@@ -258,6 +258,28 @@ SWORKS_MCP_ROOT = "C:\\path\\to\\sworks-mcp"
 | `cad_render` | **Spec-First** | 渲染着色多视角 PNG（`SaveBMP` → `zlib` 编码，跨语言 `swStandardViews_e`）到 `runs/<task_id>/images/`。 |
 | `cad_export` | **Spec-First** *(`.SLDDRW` 免门禁)* | 对 `.SLDPRT`/`.SLDASM` 导出 AP214 STEP（`StepCheck`）与单文件 STL；对 `.SLDDRW` 导出 `PDF` / `1:1 DXF` / `DWG` / `PNG`（`DrawingCheck`）。 |
 | `cad_finalize` | **Spec-First** | 清空 `.scratch/`、关闭任务文档、释放工作目录锁、还原全部用户偏好、生成 `manifest.json`（含 `drawings` 清单）并按需关闭 SolidWorks。 |
+
+### CLI 命令行直调示例
+
+10 个 MCP 工具同样支持通过 `sworks-mcp.exe` 子命令直接调用：
+
+```powershell
+# 环境与 SolidWorks 2021-2026 自动发现自检
+.\target\release\sworks-mcp.exe doctor
+
+# 免 Spec 独立模式：任意 .SLDPRT / .SLDASM / .STEP 一键生成国标二维工程图
+.\target\release\sworks-mcp.exe drawing path\to\part_or_model.STEP --out-dir runs\step_drw --standard gb --formats slddrw,pdf,dxf,png
+
+# 装配体全套级联出图（BOM 明细表 + 自动球标 + 全部子零件图 + 合并多页 _pack.pdf 图册）
+.\target\release\sworks-mcp.exe drawing bracket_shaft_asm.SLDASM --task-id bracket_shaft_demo --pack --standard gb
+
+# 对现存 .SLDDRW 重新导出矢量 PDF 与 1:1 毫米比例 DXF（含 DrawingCheck 校验）
+.\target\release\sworks-mcp.exe export runs\step_drw\drawings\part_or_model.SLDDRW --formats pdf,dxf
+
+# 专用 SolidWorks 会话生命周期管理
+.\target\release\sworks-mcp.exe session status
+.\target\release\sworks-mcp.exe session shutdown
+```
 
 ---
 

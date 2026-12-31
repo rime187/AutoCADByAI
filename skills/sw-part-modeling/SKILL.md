@@ -12,9 +12,9 @@ Use this skill after `cad_spec_init` succeeds to build `.SLDPRT` models via `cad
 - `runner.py` executes your script inside an isolated warm Python worker attached via ROT (`PID + start_time`) to the dedicated SolidWorks 2021–2026 instance.
 - Pre-populated globals (also accessible via `ctx = sw_kit.runner.load_context()`):
   - `spec` (parsed `runs/<task_id>/spec.json`)
-  - `task_id`, `kind`, `run_dir`, `models_dir`
+  - `task_id`, `kind`, `run_dir`, `task_dir`, `models_dir`, `drawings_dir`
   - `sw_app` (attached `SldWorks.Application`)
-  - `PartBuilder`, `SketchContext`, `AssemblyBuilder`, `MateAssemblyBuilder`, `Xf`
+  - `PartBuilder`, `SketchContext`, `AssemblyBuilder`, `MateAssemblyBuilder`, `DrawingBuilder`, `Xf`, `com_safe`
 - **Always read dimensions from `spec["parameters"]`**:
 
 ```python

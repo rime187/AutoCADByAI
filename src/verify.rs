@@ -257,13 +257,19 @@ fn extract_span_mm(inspect: &Value) -> Option<[f64; 3]> {
         if v.iter().all(|x| x.is_finite()) { return Some(v); }
     }
     let a = inspect.get("bbox_mm").and_then(Value::as_array).filter(|a| a.len() == 6)?;
-    Some([(a[3].as_f64()? - a[0].as_f64()?).abs(), (a[4].as_f64()? - a[1].as_f64()?).abs(), (a[5].as_f64()? - a[2].as_f64()?).abs()])
+    let v = [(a[3].as_f64()? - a[0].as_f64()?).abs(), (a[4].as_f64()? - a[1].as_f64()?).abs(), (a[5].as_f64()? - a[2].as_f64()?).abs()];
+    v.iter().all(|x| x.is_finite()).then_some(v)
 }
 
 fn extract_holes(inspect: &Value) -> Vec<ActualHole> {
     inspect.get("holes").and_then(Value::as_array).map(|arr| arr.iter().filter_map(|h| {
         let c = h.get("center_mm").and_then(Value::as_array).filter(|a| a.len() == 3)?;
-        Some(ActualHole { center_mm: [c[0].as_f64()?, c[1].as_f64()?, c[2].as_f64()?], axis: h.get("axis")?.as_str()?.into(), diameter_mm: h.get("diameter_mm")?.as_f64()? })
+        let center_mm = [c[0].as_f64()?, c[1].as_f64()?, c[2].as_f64()?];
+        let diameter_mm = h.get("diameter_mm")?.as_f64()?;
+        if !center_mm.iter().all(|x| x.is_finite()) || !diameter_mm.is_finite() {
+            return None;
+        }
+        Some(ActualHole { center_mm, axis: h.get("axis")?.as_str()?.into(), diameter_mm })
     }).collect()).unwrap_or_default()
 }
 
@@ -291,7 +297,11 @@ fn try_augment(exp_idx: usize, expected: &[HoleExpected], actual: &[ActualHole],
     for (j, act) in actual.iter().enumerate() {
         if vis[j] || !hole_matches(&expected[exp_idx], act) { continue; }
         vis[j] = true;
-        if match_act[j].is_none() || try_augment(match_act[j].unwrap(), expected, actual, vis, match_act) {
+        let can_assign = match match_act[j] {
+            None => true,
+            Some(prev_idx) => try_augment(prev_idx, expected, actual, vis, match_act),
+        };
+        if can_assign {
             match_act[j] = Some(exp_idx);
             return true;
         }
