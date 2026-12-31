@@ -15,9 +15,16 @@ SW_OPEN_SILENT, SW_OPEN_READONLY, SW_OPEN_OVERRIDE_LIGHTWEIGHT = 1, 2, 64
 SW_SAVE_CURRENT_VERSION, SW_SAVE_OPT_SILENT, SW_SAVE_OPT_COPY, SW_SAVE_OPT_SILENT_COPY = 0, 1, 2, 3
 SW_REBUILD_DONT_ON_ACTIVATION = 1
 SW_PREF_TOGGLE_INPUT_DIM_VAL_ON_CREATE, SW_PREF_TOGGLE_STL_COMPONENTS_INTO_ONE_FILE, SW_PREF_TOGGLE_STEP_EXPORT_FACE_EDGE_PROPS, SW_PREF_TOGGLE_STEP_EXPORT_APPEARANCES, SW_PREF_TOGGLE_AUTO_NORMAL_TO_SKETCH = 10, 72, 397, 787, 477
+SW_PREF_TOGGLE_DXF_MAPPING, SW_PREF_TOGGLE_DXF_DONT_SHOW_MAP = 8, 21
+SW_PREF_TOGGLE_TIFF_SCALE_TO_FIT, SW_PREF_TOGGLE_TIFF_ALL_SHEETS, SW_PREF_TOGGLE_TIFF_USE_SHEET_SIZE = 28, 405, 406
 SW_PREF_INT_UNITS_LINEAR, SW_PREF_INT_STEP_AP = 47, 75
+SW_PREF_INT_TIFF_SCREEN_OR_PRINT, SW_PREF_INT_TIFF_IMAGE_TYPE, SW_PREF_INT_TIFF_PRINT_DPI, SW_TIFF_IMAGE_RGB = 6, 7, 9, 1
+SW_PREF_INT_DXF_VERSION, SW_PREF_INT_DXF_OUTPUT_FONTS, SW_PREF_INT_DXF_OUTPUT_LINESTYLES, SW_PREF_INT_DXF_OUTPUT_NO_SCALE, SW_PREF_INT_DXF_MULTI_SHEET_OPTION = 0, 1, 135, 136, 253
+SW_PREF_INT_DXF_OUTPUT_1TO1_SCALE = SW_PREF_INT_DXF_OUTPUT_NO_SCALE
+SW_PREF_INT_DRAWING_PROJECTION_TYPE = 79
 SW_PREF_DBL_MATE_ANIM_SPEED, SW_PREF_DBL_VIEW_ANIM_SPEED, SW_PREF_DBL_VIEW_TRANS_HIDE_SHOW, SW_PREF_DBL_VIEW_TRANS_ISOLATE = 37, 38, 87, 88
-SW_PREF_STR_DEFAULT_TEMPLATE_PART, SW_PREF_STR_DEFAULT_TEMPLATE_ASSEMBLY, SW_LENGTH_UNIT_MM = 8, 9, 0
+SW_PREF_DBL_DXF_OUTPUT_SCALE_FACTOR = 79
+SW_PREF_STR_DEFAULT_TEMPLATE_PART, SW_PREF_STR_DEFAULT_TEMPLATE_ASSEMBLY, SW_PREF_STR_DEFAULT_TEMPLATE_DRAWING, SW_PREF_STR_BOM_TEMPLATES, SW_LENGTH_UNIT_MM = 8, 9, 10, 22, 0
 SW_END_COND_BLIND, SW_END_COND_THROUGH_ALL, SW_END_COND_MID_PLANE, SW_START_SKETCH_PLANE = 0, 1, 6, 0
 SW_REF_PLANE_DISTANCE, SW_REF_PLANE_OPTION_FLIP = 8, 256
 SW_BODY_SOLID, SW_IN_THIS_CONFIGURATION, SW_CUSTOM_INFO_TEXT, SW_CUSTOM_PROP_REPLACE = 0, 1, 30, 2
@@ -29,6 +36,24 @@ SW_CHAMFER_KEEP_FEATURE, SW_CHAMFER_TANGENT_PROPAGATION, SW_CHAMFER_ANGLE_DISTAN
 SW_MATE_ALIGN_ALIGNED, SW_MATE_ALIGN_ANTI_ALIGNED, SW_MATE_ALIGN_CLOSEST, SW_ADD_MATE_NO_ERROR = 0, 1, 2, 1
 SW_COMPONENT_HIDDEN, SW_COMPONENT_VISIBLE = 0, 1
 SW_VIEW_FRONT, SW_VIEW_BACK, SW_VIEW_LEFT, SW_VIEW_RIGHT, SW_VIEW_TOP, SW_VIEW_BOTTOM, SW_VIEW_ISO = 1, 2, 3, 4, 5, 6, 7
+SW_EXPORT_PDF_DATA, SW_EXPORT_SHEETS_ALL, SW_EXPORT_SHEETS_CURRENT = 1, 1, 2
+SW_DXF_ACTIVE_SHEET_ONLY, SW_DXF_SEPARATE_SHEETS, SW_DXF_MULTI_SHEET, SW_DXF_FORMAT_R2013 = 0, 1, 2, 7
+SW_FIRST_ANGLE_PROJECTION, SW_THIRD_ANGLE_PROJECTION = 1, 2
+SW_PAPER_A4, SW_PAPER_A4_VERTICAL, SW_PAPER_A3, SW_PAPER_A2, SW_PAPER_A1, SW_PAPER_A0, SW_PAPER_USER_DEFINED = 6, 7, 8, 9, 10, 11, 12
+SW_TEMPLATE_CUSTOM, SW_TEMPLATE_NONE = 12, 13
+SW_DISPLAY_WIREFRAME, SW_DISPLAY_HIDDEN_GREYED, SW_DISPLAY_HIDDEN, SW_DISPLAY_SHADED, SW_DISPLAY_SHADED_EDGES = 0, 1, 2, 3, 7
+SW_IMPORT_ITEMS_ENTIRE_MODEL = 0
+SW_INSERT_DIMENSIONS, SW_INSERT_DIMS_MARKED, SW_INSERT_DIMS_UNMARKED, SW_INSERT_HOLE_CALLOUT = 8, 32768, 524288, 1048576
+SW_CENTERMARK_HOLE, SW_CENTERMARK_FILLETS, SW_CENTERMARK_SLOTS = 1, 2, 4
+SW_CENTERMARK_LINEAR_LINES, SW_CENTERMARK_CIRCULAR_LINES = 1, 2
+SW_BOM_ANCHOR_TOP_LEFT, SW_BOM_ANCHOR_TOP_RIGHT, SW_BOM_ANCHOR_BOTTOM_LEFT, SW_BOM_ANCHOR_BOTTOM_RIGHT = 1, 2, 3, 4
+SW_BOM_TYPE_PARTS_ONLY, SW_BOM_TYPE_TOP_LEVEL_ONLY, SW_BOM_TYPE_INDENTED, SW_INDENTED_BOM_NOT_SET = 1, 2, 3, 3
+SW_TABLE_TYPE_BOM = 2
+SW_BALLOON_LAYOUT_SQUARE, SW_BALLOON_LAYOUT_CIRCLE, SW_BALLOON_LAYOUT_TOP, SW_BALLOON_LAYOUT_BOTTOM, SW_BALLOON_LAYOUT_RIGHT, SW_BALLOON_LAYOUT_LEFT = 1, 2, 3, 4, 5, 6
+SW_BALLOON_STYLE_CIRCULAR, SW_BALLOON_FIT_2CHARS, SW_BALLOON_TEXT_ITEM_NUMBER, SW_BALLOON_TEXT_QUANTITY = 1, 2, 1, 2
+SW_VIEW_ENTITY_EDGE, SW_VIEW_ENTITY_VERTEX, SW_VIEW_ENTITY_FACE, SW_VIEW_ENTITY_SILHOUETTE_EDGE = 1, 2, 3, 4
+SW_SECTION_NOT_ALIGNED, SW_SECTION_OFFSET, SW_SECTION_CHANGE_DIR, SW_SECTION_SCALE_WITH_MODEL = 1, 2, 4, 8
+SW_LEADER_NONE, SW_LEADER_STRAIGHT, SW_LEADER_BENT, SW_TEXT_JUSTIFY_LEFT, SW_DIM_TEXT_PREFIX = 0, 1, 2, 1, 1
 
 _EXT_TO_DOC = {".sldprt": SW_DOC_PART, ".sldasm": SW_DOC_ASSEMBLY, ".slddrw": SW_DOC_DRAWING}
 _DISPATCH_TYPES = (win32com.client.dynamic.CDispatch, win32com.client.DispatchBaseClass)
@@ -126,7 +151,7 @@ def doc_volume_mm3(doc: Any) -> float:
 def save_as(doc: Any, path: str | os.PathLike[str], version: int = SW_SAVE_CURRENT_VERSION, options: int = SW_SAVE_OPT_SILENT, export_data: Any = None, sw_app: Any = None, activate: bool = True, adv_options: Any = None) -> str:
     abs_path = os.path.abspath(str(path))
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-    if _WARM_POOL is not None and sw_app is not None and Path(abs_path).suffix.lower() in (".sldprt", ".sldasm"):
+    if _WARM_POOL is not None and sw_app is not None and Path(abs_path).suffix.lower() in (".sldprt", ".sldasm", ".slddrw"):
         _WARM_POOL.evict_for_save(sw_app, abs_path, doc)
     if sw_app is not None and activate and is_doc_visible(doc): activate_doc(sw_app, doc)
     ext, ed, adv = get_val(doc, "Extension"), (export_data if export_data is not None else empty_dispatch()), (adv_options if adv_options is not None else empty_dispatch())
@@ -207,21 +232,31 @@ class DocPool:
     def evict_assemblies(self, sw_app: Any = None) -> None:
         for k in [k for k in self._entries if k.endswith(".sldasm")]: self._evict(k, sw_app)
 
+    def evict_drawings(self, sw_app: Any = None) -> None:
+        for k in [k for k in self._entries if k.endswith(".slddrw")]: self._evict(k, sw_app)
+
     def evict_for_save(self, sw_app: Any, abs_path: str, current_doc: Any) -> None:
         key, cur = norm_path(abs_path), ""
         with suppress(Exception): cur = get_val(current_doc, "GetPathName") or ""
-        if key.endswith(".sldprt"): self.evict_assemblies(sw_app)
+        if key.endswith(".sldprt"):
+            self.evict_assemblies(sw_app)
+            self.evict_drawings(sw_app)
+        elif key.endswith(".sldasm"):
+            self.evict_drawings(sw_app)
         if not (cur and norm_path(cur) == key):
             self._evict(key, sw_app)
             with suppress(Exception):
                 if (ex := call_method(sw_app, "GetOpenDocumentByName", abs_path)) is not None: close_doc(sw_app, ex)
 
     def park(self, sw_app: Any, doc: Any, abs_path: str, writable: bool = True, visible: bool = True) -> None:
+        if abs_path.lower().endswith(".slddrw"): visible = True
         if (stamp := _file_stamp(abs_path)) is None: close_doc(sw_app, doc); return
         self._store(norm_path(abs_path), (sw_app, doc, stamp, writable, visible), sw_app)
 
     def acquire(self, sw_app: Any, abs_path: str, options: int, writable: bool, visible: bool) -> Any:
         key, stamp = norm_path(abs_path), _file_stamp(abs_path)
+        is_asm, is_drw = key.endswith(".sldasm"), key.endswith(".slddrw")
+        if is_drw: visible = True  # DrawingDoc MUST NEVER be opened invisible
         if (e := self._entries.get(key)) is not None:
             c_app, c_doc, c_stamp, c_w, c_vis = e
             if c_app is sw_app and stamp is not None and c_stamp == stamp and (not writable or c_w) and (not visible or c_vis):
@@ -229,12 +264,13 @@ class DocPool:
                     if (cur := get_val(c_doc, "GetPathName") or "") and norm_path(cur) == key:
                         self._entries.move_to_end(key); return c_doc
             self._evict(key, sw_app)
-            if key.endswith(".sldprt"): self.evict_assemblies(sw_app)
-        is_asm = key.endswith(".sldasm")
+            if key.endswith(".sldprt"):
+                self.evict_assemblies(sw_app)
+                self.evict_drawings(sw_app)
         eff_opts = (SW_OPEN_SILENT | SW_OPEN_OVERRIDE_LIGHTWEIGHT) if is_asm else options
         with (nullcontext() if visible else doc_invisible(sw_app, SW_DOC_ASSEMBLY if is_asm else SW_DOC_PART)):
             doc = open_doc(sw_app, abs_path, options=eff_opts)
-        if is_asm:
+        if is_asm or is_drw:
             with suppress(Exception): call_method(doc, "ResolveAllLightWeightComponents", False)
         if (stamp := _file_stamp(abs_path)) is not None:
             self._store(key, (sw_app, doc, stamp, not bool(eff_opts & SW_OPEN_READONLY), visible), sw_app)
@@ -258,9 +294,11 @@ def get_warm_pool() -> DocPool | None: return _WARM_POOL
 @contextmanager
 def borrow_doc(sw_app: Any, path: str | os.PathLike[str], options: int = SW_OPEN_SILENT | SW_OPEN_READONLY | SW_OPEN_OVERRIDE_LIGHTWEIGHT, writable: bool = False, visible: bool = True):
     abs_path = os.path.abspath(str(path))
+    ext = Path(abs_path).suffix.lower()
+    if ext == ".slddrw": visible = True
     if _WARM_POOL is not None:
         yield _WARM_POOL.acquire(sw_app, abs_path, options, writable, visible); return
-    with (nullcontext() if visible else doc_invisible(sw_app, _EXT_TO_DOC.get(Path(abs_path).suffix.lower(), SW_DOC_PART))):
+    with (nullcontext() if visible else doc_invisible(sw_app, _EXT_TO_DOC.get(ext, SW_DOC_PART))):
         doc = open_doc(sw_app, abs_path, options=options)
     try: yield doc
     finally: close_doc(sw_app, doc)

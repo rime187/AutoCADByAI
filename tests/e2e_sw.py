@@ -32,6 +32,7 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 STDIO_TASK_ID = "bracket_shaft_demo"
 HTTP_TASK_ID = "bracket_shaft_http_demo"
+STANDALONE_STEP_DIR_NAME = "standalone_step_drw"
 
 BRACKET_SCRIPT = r"""import os
 
@@ -113,6 +114,56 @@ def assert_valid_png(path: str | Path) -> None:
     data = p.read_bytes()
     assert len(data) > 256, f"PNG file too small ({len(data)} bytes): {p}"
     assert data.startswith(PNG_SIGNATURE), f"Invalid PNG signature in {p}"
+
+
+def assert_valid_pdf(path: str | Path) -> None:
+    p = Path(path)
+    assert p.is_file(), f"PDF file does not exist: {p}"
+    data = p.read_bytes()
+    assert len(data) > 128, f"PDF file too small ({len(data)} bytes): {p}"
+    assert data.startswith(b"%PDF-"), f"Invalid PDF header in {p}"
+
+
+def assert_valid_dxf(path: str | Path) -> None:
+    p = Path(path)
+    assert p.is_file(), f"DXF file does not exist: {p}"
+    text = p.read_text(encoding="utf-8", errors="ignore")
+    assert "ENTITIES" in text, f"DXF missing ENTITIES section: {p}"
+    entity_tags = ("LINE", "ARC", "CIRCLE", "LWPOLYLINE", "POLYLINE", "SPLINE", "ELLIPSE", "INSERT")
+    assert any(tag in text for tag in entity_tags), f"DXF ENTITIES contains no geometric primitives: {p}"
+
+
+def unwrap_drawing_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    data = payload.get("data")
+    if isinstance(data, dict) and "drawings" in data:
+        return data
+    return payload
+
+
+def resolve_drawing_artifact(d: dict[str, Any], base_dir: Path, stem: str, fmt: str) -> Path:
+    if fmt == "slddrw":
+        raw = d.get("slddrw_path")
+        if isinstance(raw, str) and raw:
+            return Path(raw)
+        return base_dir / "drawings" / f"{stem}.SLDDRW"
+    exps = d.get("exports")
+    if isinstance(exps, dict) and fmt in exps:
+        val = exps[fmt]
+        if isinstance(val, str) and val:
+            return Path(val)
+        if isinstance(val, dict) and isinstance(val.get("path"), str):
+            return Path(val["path"])
+    elif isinstance(exps, list):
+        for entry in exps:
+            if (
+                isinstance(entry, dict)
+                and str(entry.get("format", "")).lower() == fmt
+                and isinstance(entry.get("path"), str)
+            ):
+                return Path(entry["path"])
+    if fmt == "png":
+        return base_dir / "images" / f"{stem}_drw.png"
+    return base_dir / "exports" / f"{stem}.{fmt}"
 
 
 def parse_tool_result(rpc_resp: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
@@ -299,7 +350,7 @@ class HttpMcpClient:
 
 def cleanup_stale_state() -> None:
     log("Cleaning stale run directories and active task state...")
-    for tid in (STDIO_TASK_ID, HTTP_TASK_ID):
+    for tid in (STDIO_TASK_ID, HTTP_TASK_ID, STANDALONE_STEP_DIR_NAME):
         tdir = REPO_ROOT / "runs" / tid
         if tdir.exists():
             shutil.rmtree(tdir)
@@ -320,6 +371,8 @@ def assert_session_cleanly_shut_down(prev_pid: int | None, prev_ct: int | None) 
     assert not (cad_dir / "sw_pid.txt").exists(), ".cad/sw_pid.txt still exists after shutdown"
     assert not (cad_dir / "sw_pref_orig.txt").exists(), ".cad/sw_pref_orig.txt still exists after shutdown"
     assert not (cad_dir / "sw_export_prefs_orig.json").exists(), ".cad/sw_export_prefs_orig.json still exists after shutdown"
+    assert not (cad_dir / "sw_dxf_prefs_orig.json").exists(), ".cad/sw_dxf_prefs_orig.json still exists after shutdown"
+    assert not (cad_dir / "sw_img_prefs_orig.json").exists(), ".cad/sw_img_prefs_orig.json still exists after shutdown"
     if prev_pid is not None and prev_ct is not None:
         cfg = sw_session.load_config(REPO_ROOT / "sworks.json")
         assert not sw_session.is_owned_process(prev_pid, prev_ct, cfg["_sw_exe"]), (
@@ -345,7 +398,8 @@ def run_stdio_acceptance() -> None:
         assert init["result"]["serverInfo"]["name"] == "sworks-mcp"
         client.notify("notifications/initialized")
         tools_resp = client.request("tools/list")
-        assert len(tools_resp["result"]["tools"]) == 9
+        assert len(tools_resp["result"]["tools"]) == 10
+        assert "cad_drawing" in {t["name"] for t in tools_resp["result"]["tools"]}
 
         # 1. Pre-spec_init: cad_doctor & cad_session(status) succeed; cad_run_script blocked
         is_err, doc = client.call_tool("cad_doctor")
@@ -465,7 +519,7 @@ def run_stdio_acceptance() -> None:
         for item in rendered:
             assert_valid_png(item["path"])
 
-        # 9. cad_export AP214 STEP + StepCheck
+        # 9. cad_export AP214 STEP + StepCheck (assembly + bracket part for standalone STEP-to-2D test)
         log("Exporting AP214 STEP and verifying StepCheck...")
         is_err, exp_res = client.call_tool(
             "cad_export",
@@ -482,6 +536,76 @@ def run_stdio_acceptance() -> None:
         assert exports[0]["step_check"]["passed"] is True
         assert Path(exports[0]["path"]).is_file()
 
+        is_err, brk_exp = client.call_tool(
+            "cad_export",
+            {
+                "file": "bracket.SLDPRT",
+                "formats": ["step"],
+                "verify_step": True,
+                "task_id": STDIO_TASK_ID,
+            },
+        )
+        assert not is_err and brk_exp["ok"] is True, f"bracket STEP export failed: {brk_exp}"
+        assert brk_exp["data"]["exports"][0]["step_check"]["passed"] is True
+
+        # 9a. cad_drawing on stepped_shaft.SLDPRT (axisymmetric 2D drawing)
+        log("Generating GB 2D engineering drawing for stepped_shaft.SLDPRT...")
+        is_err, sh_drw_res = client.call_tool(
+            "cad_drawing",
+            {"file": "stepped_shaft.SLDPRT", "task_id": STDIO_TASK_ID},
+        )
+        assert not is_err and sh_drw_res["ok"] is True, f"stepped_shaft cad_drawing failed: {sh_drw_res}"
+        sh_drw_data = unwrap_drawing_payload(sh_drw_res)
+        assert len(sh_drw_data["drawings"]) == 1, f"Expected 1 drawing entry: {sh_drw_data}"
+        sh_d0 = sh_drw_data["drawings"][0]
+        assert sh_d0["geometry_class"] == "axisymmetric", f"Expected axisymmetric class: {sh_d0}"
+        assert sh_d0["drawing_check"]["passed"] is True, f"DrawingCheck failed on shaft: {sh_d0}"
+        assert resolve_drawing_artifact(sh_d0, task_dir, "stepped_shaft", "slddrw").is_file()
+        assert_valid_pdf(resolve_drawing_artifact(sh_d0, task_dir, "stepped_shaft", "pdf"))
+        assert_valid_dxf(resolve_drawing_artifact(sh_d0, task_dir, "stepped_shaft", "dxf"))
+        assert_valid_png(resolve_drawing_artifact(sh_d0, task_dir, "stepped_shaft", "png"))
+
+        # 9b. cad_drawing on bracket_shaft_asm.SLDASM with pack=True + cad_inspect(.SLDDRW)
+        log("Generating full GB 2D drawing pack (pack=True) for bracket_shaft_asm.SLDASM...")
+        is_err, asm_drw_res = client.call_tool(
+            "cad_drawing",
+            {"file": "bracket_shaft_asm.SLDASM", "pack": True, "task_id": STDIO_TASK_ID},
+        )
+        assert not is_err and asm_drw_res["ok"] is True, f"assembly pack cad_drawing failed: {asm_drw_res}"
+        asm_drw_data = unwrap_drawing_payload(asm_drw_res)
+        pack_drawings = asm_drw_data["drawings"]
+        assert len(pack_drawings) >= 3, f"Expected >= 3 drawings in pack, got: {pack_drawings}"
+        for d_item in pack_drawings:
+            assert d_item["drawing_check"]["passed"] is True, f"Pack item failed DrawingCheck: {d_item}"
+        asm_drw_item = next(
+            (
+                d
+                for d in pack_drawings
+                if d.get("kind") == "assembly"
+                or d.get("geometry_class") == "assembly"
+                or d.get("id") == "bracket_shaft_asm"
+            ),
+            pack_drawings[0],
+        )
+        assert asm_drw_item["bom_row_count"] >= 2, f"Expected bom_row_count >= 2: {asm_drw_item}"
+        assert resolve_drawing_artifact(asm_drw_item, task_dir, "bracket_shaft_asm", "slddrw").is_file()
+        assert_valid_pdf(resolve_drawing_artifact(asm_drw_item, task_dir, "bracket_shaft_asm", "pdf"))
+        assert_valid_dxf(resolve_drawing_artifact(asm_drw_item, task_dir, "bracket_shaft_asm", "dxf"))
+        assert_valid_png(resolve_drawing_artifact(asm_drw_item, task_dir, "bracket_shaft_asm", "png"))
+        pack_pdf_path = asm_drw_data.get("pack_pdf")
+        assert pack_pdf_path, f"Expected non-empty pack_pdf path in pack=True result: {asm_drw_data}"
+        assert_valid_pdf(pack_pdf_path)
+
+        log("Inspecting bracket_shaft_asm.SLDDRW via cad_inspect...")
+        is_err, drw_insp = client.call_tool(
+            "cad_inspect",
+            {"file": "bracket_shaft_asm.SLDDRW", "task_id": STDIO_TASK_ID},
+        )
+        assert not is_err and drw_insp["ok"] is True, f"cad_inspect(.SLDDRW) failed: {drw_insp}"
+        assert drw_insp["data"]["kind"] == "drawing", f"Expected kind=='drawing': {drw_insp}"
+        assert drw_insp["data"]["view_count"] >= 3, f"Expected view_count >= 3: {drw_insp}"
+        assert drw_insp["data"]["bom_part_row_count"] >= 2, f"Expected bom_part_row_count >= 2: {drw_insp}"
+
         # Record owned PID before finalize/shutdown
         is_err, sess_before = client.call_tool("cad_session", {"action": "status"})
         assert not is_err and sess_before["data"]["running"] is True
@@ -496,7 +620,13 @@ def run_stdio_acceptance() -> None:
         assert not is_err and fin_res["ok"] is True, f"cad_finalize failed: {fin_res}"
         assert fin_res["scratch_removed"] is True
         assert not (task_dir / ".scratch").exists()
-        assert Path(fin_res["manifest_path"]).is_file()
+        manifest_file = Path(fin_res["manifest_path"])
+        assert manifest_file.is_file()
+        manifest_json = json.loads(manifest_file.read_text(encoding="utf-8"))
+        assert "drawings" in manifest_json["artifacts"], f"Missing drawings in manifest: {manifest_json}"
+        assert len(manifest_json["artifacts"]["drawings"]) >= 3, (
+            f"Expected >= 3 drawings in manifest artifacts: {manifest_json['artifacts']}"
+        )
 
         is_err, sd_res = client.call_tool("cad_session", {"action": "shutdown"})
         assert not is_err and sd_res["ok"] is True, f"cad_session(shutdown) failed: {sd_res}"
@@ -506,8 +636,9 @@ def run_stdio_acceptance() -> None:
 
 
 def run_http_acceptance() -> None:
-    log("=== PHASE 2: HTTP /mcp Full E2E Acceptance (All 9 Tools) ===")
+    log("=== PHASE 2: HTTP /mcp Full E2E Acceptance (All 10 Tools) ===")
     task_dir = REPO_ROOT / "runs" / HTTP_TASK_ID
+    standalone_dir = REPO_ROOT / "runs" / STANDALONE_STEP_DIR_NAME
     client = HttpMcpClient(EXE_PATH, REPO_ROOT)
     owned_pid: int | None = None
     owned_ct: int | None = None
@@ -517,9 +648,10 @@ def run_http_acceptance() -> None:
         assert init["result"]["serverInfo"]["name"] == "sworks-mcp"
         client.notify("notifications/initialized")
         tools_resp = client.request("tools/list")
-        assert len(tools_resp["result"]["tools"]) == 9
+        assert len(tools_resp["result"]["tools"]) == 10
+        assert "cad_drawing" in {t["name"] for t in tools_resp["result"]["tools"]}
 
-        # 1. Pre-spec_init: doctor, session(start/status), gate block
+        # 1. Pre-spec_init: doctor, session(start/status), gate block, AND standalone Spec-free STEP-to-2D!
         is_err, doc = client.call_tool("cad_doctor")
         assert not is_err and doc["ok"] is True, f"HTTP cad_doctor failed: {doc}"
 
@@ -536,9 +668,43 @@ def run_http_acceptance() -> None:
         )
         assert is_err and blocked["error_code"] == "SPEC_GATE_BLOCKED"
 
-        # 2. cad_spec_init with HTTP task_id
+        # 1b. Standalone Spec-Free STEP-to-2D One-Click Drawing (NO active task initialized!)
+        log("Testing standalone Spec-free STEP-to-2D cad_drawing via HTTP before cad_spec_init...")
+        step_src_rel = f"runs/{STDIO_TASK_ID}/exports/bracket.step"
+        assert (REPO_ROOT / step_src_rel).is_file(), f"Missing exported STEP file: {step_src_rel}"
+        is_err, step_drw_res = client.call_tool(
+            "cad_drawing",
+            {
+                "file": step_src_rel,
+                "out_dir": f"runs/{STANDALONE_STEP_DIR_NAME}",
+            },
+        )
+        assert not is_err and step_drw_res["ok"] is True, (
+            f"Standalone Spec-free STEP cad_drawing failed: {step_drw_res}"
+        )
+        step_drw_data = unwrap_drawing_payload(step_drw_res)
+        assert len(step_drw_data["drawings"]) == 1, f"Expected 1 standalone drawing: {step_drw_data}"
+        sd0 = step_drw_data["drawings"][0]
+        assert sd0["drawing_check"]["passed"] is True, f"Standalone STEP DrawingCheck failed: {sd0}"
+        assert resolve_drawing_artifact(sd0, standalone_dir, "bracket", "slddrw").is_file()
+        assert_valid_pdf(resolve_drawing_artifact(sd0, standalone_dir, "bracket", "pdf"))
+        assert_valid_dxf(resolve_drawing_artifact(sd0, standalone_dir, "bracket", "dxf"))
+        assert_valid_png(resolve_drawing_artifact(sd0, standalone_dir, "bracket", "png"))
+
+        # 2. cad_spec_init with HTTP task_id AND drawings[] contract
         http_spec = copy.deepcopy(json.loads(DEMO_SPEC_PATH.read_text(encoding="utf-8")))
         http_spec["meta"]["task_id"] = HTTP_TASK_ID
+        http_spec["drawings"] = [
+            {
+                "id": "bracket",
+                "target_id": "bracket",
+                "target_kind": "part",
+                "expected": {
+                    "min_views": 3,
+                    "min_dimensions": 1,
+                },
+            }
+        ]
         is_err, spec_init = client.call_tool("cad_spec_init", {"spec": http_spec})
         assert not is_err and spec_init["ok"] is True, f"HTTP cad_spec_init failed: {spec_init}"
 
@@ -554,6 +720,16 @@ def run_http_acceptance() -> None:
             assert not is_err and res["ok"] is True, f"HTTP cad_run_script({kind}) failed: {res}"
             assert_scratch_empty(task_dir)
 
+        # 3b. Generate Spec-linked 2D drawing for bracket.SLDPRT to satisfy spec.drawings[]
+        log("Generating Spec-linked 2D drawing for bracket.SLDPRT via HTTP...")
+        is_err, http_drw = client.call_tool(
+            "cad_drawing",
+            {"file": "bracket.SLDPRT", "task_id": HTTP_TASK_ID},
+        )
+        assert not is_err and http_drw["ok"] is True, f"HTTP cad_drawing(bracket) failed: {http_drw}"
+        http_drw_data = unwrap_drawing_payload(http_drw)
+        assert http_drw_data["drawings"][0]["drawing_check"]["passed"] is True
+
         # 4. cad_inspect
         is_err, insp = client.call_tool(
             "cad_inspect",
@@ -563,9 +739,14 @@ def run_http_acceptance() -> None:
         assert insp["data"]["component_count"] == 2
         assert insp["data"]["interferences"] == []
 
-        # 5. cad_verify
+        # 5. cad_verify (verifies parts, assemblies, AND spec.drawings[] -> report.drawing_results)
         is_err, ver = client.call_tool("cad_verify", {"task_id": HTTP_TASK_ID})
         assert not is_err and ver["passed"] is True, f"HTTP cad_verify failed: {ver}"
+        drw_results = ver["report"].get("drawing_results", [])
+        assert len(drw_results) == 1, f"Expected 1 drawing_results entry in verify report: {ver['report']}"
+        assert drw_results[0]["id"] == "bracket" and drw_results[0]["passed"] is True, (
+            f"Expected bracket drawing verification pass: {drw_results}"
+        )
 
         # 6. cad_render
         is_err, ren = client.call_tool(

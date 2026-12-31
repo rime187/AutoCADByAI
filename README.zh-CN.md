@@ -18,7 +18,7 @@
   <a href="https://www.tensorblock.co/mcp/servers/github-rime187-sworks-mcp-1f574d66"><img src="https://mcp-index.tensorblock.co/v1/servers/github-rime187-sworks-mcp-1f574d66/badge.svg" alt="Indexed on TensorBlock MCP Index" /></a>
 </p>
 
-**`sworks-mcp`** 是一个轻量级、**契约优先（Spec-First）** 的 **Rust MCP 服务端**（`sworks-mcp.exe`，约 5.6 MB），搭配极薄的 **Python `win32com` SolidWorks 2021–2026 运行时**（`sw_kit`）、JSON Schema Draft 2020-12 硬门禁与 3 份 Agent Skills，面向 AI Agent 提供三维机械零件建模、装配、几何/孔位/干涉校核、多视角渲染与 AP214 STEP / STL 导出闭环能力。
+**`sworks-mcp`** 是一个轻量级、**契约优先（Spec-First）** 的 **Rust MCP 服务端**（`sworks-mcp.exe`，约 5.6 MB），搭配极薄的 **Python `win32com` SolidWorks 2021–2026 运行时**（`sw_kit`）、JSON Schema Draft 2020-12 硬门禁与 4 份 Agent Skills，面向 AI Agent 提供三维机械零件建模、装配、几何/孔位/干涉校核、多视角渲染、**国标 GB/ISO/ANSI 二维工程图一键生成**（`.SLDDRW`、BOM 明细表与球标、`pack=true` 多页级联 PDF 图册、`1:1` DXF/DWG 及外来 `.STEP` 一键转二维图）以及 AP214 STEP / STL 导出全链路闭环能力。
 
 ---
 
@@ -29,8 +29,11 @@
   - 单一原生 Windows 可执行文件（`sworks-mcp.exe`，约 5.6 MB），同时支持 **Stdio MCP**（默认）、**Streamable HTTP MCP**（`--http 127.0.0.1:<port>`）与 **CLI 命令行**。
   - 常驻 JSON-lines Python COM Worker（崩溃/超时自动强杀并透明拉起）、纯 Rust Win32 离线快路径、跨进程 `LockFileEx` 锁、GBK `MAX_PATH` 字节预检，以及 `.scratch/` 临时脚本用完即删。
 - **Spec-First 防跑偏硬门禁 + 3+1 防线**：
-  - 未通过 `cad_spec_init` 完成 `spec.json` 参数与预期指标校验前，所有建模、装配、校核、渲染、导出与收尾工具均由 Rust 层硬拦截。
+  - 未通过 `cad_spec_init` 完成 `spec.json` 参数与预期指标校验前，所有三维建模、装配、定制脚本、校核、渲染、三维导出与收尾工具均由 Rust 层硬拦截。
   - 内建逐特征体积增减校验、零孤立草图校验、实体数与特征错误码检查、凹圆柱通孔独立读回、装配干涉聚焦高亮 PNG 截图以及 AP214 STEP `StepCheck` 身份核对。
+- **三维一键转国标二维工程图（`cad_drawing`）+ 2D 四道质量防线**：
+  - **双模式兼容**：既支持在 Spec 任务内联动出图与 `drawings[]` 联合校核，也支持对任意现存 `.SLDPRT`、`.SLDASM` 或 `.STEP`/`.STP` 文件**免写 3D Spec 直接一键出图**。
+  - 几何自适应排图（常规件三视图 + 等轴测、回转轴套水平主视 + 端面、装配体 `AutoBalloon5` 球标 + 国标 BOM 明细表）、`pack=true` 级联生成全套子零件图并合成为多页 `<stem>_pack.pdf` 图册、包围盒碰撞自动降比例/升图幅重排、强制 `1:1` 毫米比例 DXF/DWG 输出与 `DrawingCheck` 深度体检。
 - **专用隔离 SolidWorks 实例**：严格按 `PID + 进程启动时间` 经 ROT（`SolidWorks_PID_<pid>`）附着自有实例，绝不触碰用户手动打开的 SolidWorks 窗口；所有临时修改的用户偏好均在退出时读回还原。
 - **全主流 AI 客户端通用**：原生兼容 **Cursor**、**Claude Code**、**Claude Desktop**、**Antigravity**、**OpenAI Codex CLI**、**Windsurf**、**VS Code（GitHub Copilot）**、**Cline / Roo Code**、**OpenCode** 及任意标准 Stdio / Streamable HTTP MCP 客户端。
 
@@ -241,19 +244,20 @@ SWORKS_MCP_ROOT = "C:\\path\\to\\sworks-mcp"
 
 ---
 
-## 9 个核心 MCP 工具
+## 10 个核心 MCP 工具
 
 | 工具名 | 门禁 | 作用 |
 |---|---|---|
 | `cad_doctor` | 随时可用 | 检查 SolidWorks 2021–2026 自动发现、`swconst.tlb` 枚举、Python/`pywin32`、模板、虚拟 TUN 网卡、会话状态与 GBK `MAX_PATH`。 |
 | `cad_session` | 随时可用 | 管理专用 SolidWorks 实例（`start` / `status` / `recycle` / `shutdown`），基于 Win32 `PID + 启动时间` 严格隔离。 |
 | `cad_spec_init` | 解锁门禁 | 按 `spec.schema.json`（Draft 2020-12）校验并落盘 `runs/<task_id>/spec.json`，校验 GBK 路径上限并解锁建模工具。 |
-| `cad_run_script` | **Spec-First** | 在常驻 Python Worker 中执行 `part` / `assembly` 建模脚本，持跨进程锁与超时强杀；成功即删临时 `.py`，失败仅保留 `.scratch/last_failed.py`。 |
-| `cad_inspect` | 随时可用 | 只读检查 `.SLDPRT` / `.SLDASM`（特征树、尺寸、实体、体积、包围盒、凹圆柱通孔、装配零部件与干涉）。 |
-| `cad_verify` | **Spec-First** | 按 `spec.json` 独立读回校核全部零件与装配体，发生干涉时自动输出隔离高亮聚焦 PNG，并写入 `checks/report.{json,md}`。 |
+| `cad_run_script` | **Spec-First** | 在常驻 Python Worker 中执行 `part` / `assembly` / `drawing`（`DrawingBuilder`）脚本，持跨进程锁与超时强杀；成功即删临时 `.py`，失败仅保留 `.scratch/last_failed.py`。 |
+| `cad_drawing` | **双模式** | 从任务内模型或外部任意 `.SLDPRT` / `.SLDASM` / `.STEP` 一键生成 GB/ISO/ANSI 二维工程图（`.SLDDRW` + `.PDF` + `1:1 .DXF` + `.PNG` 预览，可选 `.DWG`），支持 BOM 明细表、自动球标、`pack=true` 全套级联多页 PDF 图册与 `DrawingCheck`。 |
+| `cad_inspect` | 随时可用 | 只读检查 `.SLDPRT` / `.SLDASM` / `.SLDDRW`（特征树、尺寸、实体、体积、包围盒、凹圆柱通孔、装配零部件与干涉、工程图图幅/视图/球标/BOM 明细表）。 |
+| `cad_verify` | **Spec-First** | 按 `spec.json` 独立读回校核全部零件、装配体及可选 `drawings[]`，发生干涉时自动输出隔离高亮聚焦 PNG，并写入 `checks/report.{json,md}`。 |
 | `cad_render` | **Spec-First** | 渲染着色多视角 PNG（`SaveBMP` → `zlib` 编码，跨语言 `swStandardViews_e`）到 `runs/<task_id>/images/`。 |
-| `cad_export` | **Spec-First** | 导出 AP214 STEP（含外观颜色与 `StepCheck` 身份校验）及可选单文件 STL 到 `runs/<task_id>/exports/`。 |
-| `cad_finalize` | **Spec-First** | 清空 `.scratch/`、关闭任务文档、释放工作目录锁、还原全部用户偏好、生成 `manifest.json` 并按需关闭 SolidWorks。 |
+| `cad_export` | **Spec-First** *(`.SLDDRW` 免门禁)* | 对 `.SLDPRT`/`.SLDASM` 导出 AP214 STEP（`StepCheck`）与单文件 STL；对 `.SLDDRW` 导出 `PDF` / `1:1 DXF` / `DWG` / `PNG`（`DrawingCheck`）。 |
+| `cad_finalize` | **Spec-First** | 清空 `.scratch/`、关闭任务文档、释放工作目录锁、还原全部用户偏好、生成 `manifest.json`（含 `drawings` 清单）并按需关闭 SolidWorks。 |
 
 ---
 
@@ -271,7 +275,7 @@ sworks-mcp/
 ├── AGENTS.md                   # 工程与建模协作规则
 ├── rules/AGENTS.md             # Antigravity 插件常驻规则
 ├── docs/sw_calibration.md      # SolidWorks 2021-2026 官方 API 与 COM 标定手册
-├── skills/                     # 3 份 Agent Skills：sw-spec-planner、sw-part-modeling、sw-assembly-verify
+├── skills/                     # 4 份 Agent Skills：sw-spec-planner、sw-part-modeling、sw-assembly-verify、sw-drawing-2d
 ├── src/                        # Rust MCP 核心服务（Stdio / HTTP / CLI）、Spec-First 门禁与 Worker 池
 ├── sw_kit/                     # Python SolidWorks 2021-2026 COM 运行时与常驻 JSON-lines Worker
 └── tests/                      # demo_spec.json、integration_tests.rs、test_sw_kit.py、e2e_sw.py
@@ -288,17 +292,17 @@ cargo build --release
 # Rust 单元与集成测试（不启动 SolidWorks）
 cargo test
 
-# Python 纯逻辑单测（含 SW 2021-2026 兼容与 swconst.tlb 枚举测试）
+# Python 纯逻辑单测（含 SW 2021-2026 兼容、工程图自适应重排、PDF 图册合并与 DrawingCheck）
 python -m unittest tests/test_sw_kit.py
 
-# SolidWorks 真机全链路 E2E 验收（Stdio MCP + HTTP /mcp，全部 9 工具）
+# SolidWorks 真机全链路 E2E 验收（Stdio MCP + HTTP /mcp，全部 10 工具 + 2D 图册 + STEP 一键出图）
 python tests/e2e_sw.py
 ```
 
-## v1 能力边界
+## 能力边界
 
-- **包含**：**SolidWorks 2021–2026** 三维核心闭环（`.SLDPRT`、`.SLDASM`、`cad_verify`、多视角 PNG 渲染、AP214 STEP + `StepCheck`、单文件 STL）。
-- **暂不包含**：2D 工程图（`.SLDDRW` / DXF / PDF / 明细表）与外来 STEP 逆向特征识别。
+- **包含**：**SolidWorks 2021–2026** 3D + 2D 全链路工程闭环（`.SLDPRT` 零件、`.SLDASM` 装配体、`cad_verify` 联合校核、多视角 PNG 渲染、AP214 STEP + `StepCheck`、单文件 STL、`.SLDDRW` 国标 GB/ISO/ANSI 二维工程图、BOM 明细表与自动球标、`pack=true` 多页汇总 PDF 图册、`1:1` DXF/DWG 与 PDF 导出 `DrawingCheck`，以及 `.STEP`/`.STP` 直接导入一键转二维工程图）。
+- **暂不包含**：外来 STEP 逆向重建参数化三维特征树。
 
 ## Glama MCP 目录
 

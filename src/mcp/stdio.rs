@@ -46,7 +46,7 @@ mod tests {
         let lines: Vec<&str> = std::str::from_utf8(&output).unwrap().lines().collect();
         assert_eq!(lines.len(), 2);
         let (r1, r2): (Value, Value) = (serde_json::from_str(lines[0]).unwrap(), serde_json::from_str(lines[1]).unwrap());
-        assert!(r1["id"] == 1 && r1["result"]["protocolVersion"] == "2025-03-26" && r2["id"] == 2 && r2["result"]["tools"].as_array().unwrap().len() == 9);
+        assert!(r1["id"] == 1 && r1["result"]["protocolVersion"] == "2025-03-26" && r2["id"] == 2 && r2["result"]["tools"].as_array().unwrap().len() == 10);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -6,8 +6,9 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import com_safe, compat, export, inspect, render, session
+from . import com_safe, compat, drawing, export, inspect, render, session
 from .assembly import AssemblyBuilder, MateAssemblyBuilder, Xf
+from .drawing import DrawingBuilder
 from .part import PartBuilder, SketchContext
 
 _ACTIVE_CONTEXT: dict[str, Any] | None = None
@@ -36,6 +37,8 @@ class _WorkerState:
             if session.is_owned_process(self.pid, self.ct, sw_exe) and ((mem := session.get_process_memory_gb(self.pid)) is None or mem <= recycle_gb):
                 with suppress(Exception):
                     if (cdir / "sw_export_prefs_orig.json").is_file(): session.restore_export_prefs(self.sw_app, cdir)
+                    if (cdir / "sw_dxf_prefs_orig.json").is_file(): session.restore_dxf_prefs(self.sw_app, cdir)
+                    if (cdir / "sw_img_prefs_orig.json").is_file(): session.restore_img_prefs(self.sw_app, cdir)
                     if not self.prefs_disabled or not (cdir / "sw_pref_orig.txt").is_file():
                         session.backup_and_disable_dim_pref(self.sw_app, cdir); session.backup_and_disable_anim_prefs(self.sw_app, cdir); self.prefs_disabled = True
                     return self.sw_app, {"action": "start", "running": True, "owned": True, "pid": self.pid, "creation_filetime": str(self.ct), "memory_gb": mem, "rot_connected": True, "prefs_restored": False, "started_new": False, "message": f"Connected to dedicated SolidWorks PID {self.pid}"}
@@ -53,7 +56,8 @@ def load_context() -> dict[str, Any]:
     tid = os.environ.get("SWORKS_TASK_ID") or os.environ.get("SW_CAD_TASK_ID") or spec.get("meta", {}).get("task_id", "")
     kind = os.environ.get("SWORKS_KIND") or os.environ.get("SW_CAD_KIND", "part")
     mdir = os.environ.get("SWORKS_MODELS_DIR") or os.environ.get("SW_CAD_MODELS_DIR") or str(Path(run_dir) / "models")
-    return {"spec": spec, "task_id": tid, "kind": kind, "run_dir": run_dir, "task_dir": run_dir, "models_dir": mdir, "sw_app": None}
+    ddir = os.environ.get("SWORKS_DRAWINGS_DIR") or os.environ.get("SW_CAD_DRAWINGS_DIR") or str(Path(run_dir) / "drawings")
+    return {"spec": spec, "task_id": tid, "kind": kind, "run_dir": run_dir, "task_dir": run_dir, "models_dir": mdir, "drawings_dir": ddir, "sw_app": None}
 
 def _parse_bool(val: str) -> bool:
     if (low := str(val).strip().lower()) in ("true", "1", "yes", "y"): return True
@@ -83,6 +87,13 @@ def _cmd_doctor(args: argparse.Namespace, cfg: dict[str, Any], warnings: list[st
     if (adapters := session.active_macless_ip_adapters()): warnings.append(f"Active macless TUN adapters detected ({', '.join(adapters)}): ~150 MB/s WMI leak risk in SolidWorks")
     with _com_ctx(worker): sess = session.status(cfg, rot_connected_override=(True if (worker and worker.sw_app is not None) else None))
     tpls = {**compat.read_registry_templates(sw_year), "year": sw_year}
+    sw_dir = cfg.get("solidworks_dir")
+    if not tpls.get("part_template"):
+        with suppress(Exception): tpls["part_template"] = compat.resolve_default_template(None, "part", year=sw_year, sw_dir=sw_dir)
+    if not tpls.get("assembly_template"):
+        with suppress(Exception): tpls["assembly_template"] = compat.resolve_default_template(None, "assembly", year=sw_year, sw_dir=sw_dir)
+    if not tpls.get("drawing_template"):
+        with suppress(Exception): tpls["drawing_template"] = compat.resolve_drawing_template_and_format(None, "A3", "gb", year=sw_year, sw_dir=sw_dir)[0]
     return {
         "python": {"executable": sys.executable, "version": sys.version.split()[0], "pywin32_ok": True},
         "solidworks": {
@@ -111,8 +122,15 @@ def _cmd_session(args: argparse.Namespace, cfg: dict[str, Any], warnings: list[s
         if action == "shutdown": return session.shutdown(cfg, sw_app=cached, on_before_wait=clear_cb)
     raise ValueError(f"Unsupported session action: {action}")
 
-def _snapshot_models(models_dir: Path) -> dict[str, tuple[int, int]]:
-    return {str(p.resolve()): (int(p.stat().st_mtime_ns), int(p.stat().st_size)) for p in models_dir.iterdir() if p.is_file() and p.suffix.lower() in (".sldprt", ".sldasm")} if models_dir.is_dir() else {}
+def _snapshot_models(*dirs: Path) -> dict[str, tuple[int, int]]:
+    snap: dict[str, tuple[int, int]] = {}
+    for d in dirs:
+        if d.is_dir():
+            for p in d.iterdir():
+                if p.is_file() and p.suffix.lower() in (".sldprt", ".sldasm", ".slddrw"):
+                    st = p.stat()
+                    snap[str(p.resolve())] = (int(st.st_mtime_ns), int(st.st_size))
+    return snap
 
 def _close_untitled_docs(sw_app: Any) -> None:
     with suppress(Exception):
@@ -127,19 +145,23 @@ def _cmd_run_script(args: argparse.Namespace, cfg: dict[str, Any], warnings: lis
     script_path, task_dir, spec_path = _req_file(args.script, "Script file"), Path(args.task_dir).resolve(), _req_file(args.spec, "Spec file")
     compile(script_path.read_text(encoding="utf-8"), str(script_path), "exec")  # Fail fast before SW connect/launch
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    task_id, models_dir = str(spec.get("meta", {}).get("task_id", "")), (task_dir / "models").resolve()
+    task_id = str(spec.get("meta", {}).get("task_id", ""))
+    models_dir, drawings_dir = (task_dir / "models").resolve(), (task_dir / "drawings").resolve()
     models_dir.mkdir(parents=True, exist_ok=True)
+    drawings_dir.mkdir(parents=True, exist_ok=True)
     os.environ.update(
-        SWORKS_RUN_DIR=str(task_dir), SWORKS_MODELS_DIR=str(models_dir), SWORKS_SPEC_PATH=str(spec_path), SWORKS_KIND=str(args.kind), SWORKS_TASK_ID=task_id,
-        SW_CAD_RUN_DIR=str(task_dir), SW_CAD_MODELS_DIR=str(models_dir), SW_CAD_SPEC_PATH=str(spec_path), SW_CAD_KIND=str(args.kind), SW_CAD_TASK_ID=task_id,
+        SWORKS_RUN_DIR=str(task_dir), SWORKS_MODELS_DIR=str(models_dir), SWORKS_DRAWINGS_DIR=str(drawings_dir), SWORKS_SPEC_PATH=str(spec_path), SWORKS_KIND=str(args.kind), SWORKS_TASK_ID=task_id,
+        SW_CAD_RUN_DIR=str(task_dir), SW_CAD_MODELS_DIR=str(models_dir), SW_CAD_DRAWINGS_DIR=str(drawings_dir), SW_CAD_SPEC_PATH=str(spec_path), SW_CAD_KIND=str(args.kind), SW_CAD_TASK_ID=task_id,
     )
-    before = _snapshot_models(models_dir)
+    before = _snapshot_models(models_dir, drawings_dir)
     with _sw_call(cfg, warnings, worker) as sw_app:
-        if worker is not None: worker.pool.evict_assemblies(sw_app)
-        ctx = {"spec": spec, "task_id": task_id, "kind": args.kind, "run_dir": str(task_dir), "task_dir": str(task_dir), "models_dir": str(models_dir), "sw_app": sw_app}
+        if worker is not None:
+            if args.kind == "drawing": worker.pool.evict_drawings(sw_app)
+            else: worker.pool.evict_assemblies(sw_app); worker.pool.evict_drawings(sw_app)
+        ctx = {"spec": spec, "task_id": task_id, "kind": args.kind, "run_dir": str(task_dir), "task_dir": str(task_dir), "models_dir": str(models_dir), "drawings_dir": str(drawings_dir), "sw_app": sw_app}
         _ACTIVE_CONTEXT, failed, ns = ctx, False, None
         try:
-            g = {**ctx, "PartBuilder": PartBuilder, "SketchContext": SketchContext, "AssemblyBuilder": AssemblyBuilder, "MateAssemblyBuilder": MateAssemblyBuilder, "Xf": Xf, "com_safe": com_safe}
+            g = {**ctx, "PartBuilder": PartBuilder, "SketchContext": SketchContext, "AssemblyBuilder": AssemblyBuilder, "MateAssemblyBuilder": MateAssemblyBuilder, "DrawingBuilder": DrawingBuilder, "Xf": Xf, "com_safe": com_safe}
             with com_safe.fast_ui(sw_app, suppress_graphics=False): ns = runpy.run_path(str(script_path), init_globals=g, run_name="__main__")
         except Exception: failed = True; raise
         finally:
@@ -147,19 +169,101 @@ def _cmd_run_script(args: argparse.Namespace, cfg: dict[str, Any], warnings: lis
             if ns is not None: ns.clear()
             if failed: _close_untitled_docs(sw_app)
             with suppress(Exception): com_safe.ensure_graphics_on(com_safe.get_val(sw_app, "ActiveDoc"), sw_app)
-    after = _snapshot_models(models_dir)
-    return {"kind": args.kind, "task_id": task_id, "models_dir": str(models_dir), "outputs": sorted(p for p, m in after.items() if before.get(p) != m)}
+    after = _snapshot_models(models_dir, drawings_dir)
+    return {"kind": args.kind, "task_id": task_id, "models_dir": str(models_dir), "drawings_dir": str(drawings_dir), "outputs": sorted(p for p, m in after.items() if before.get(p) != m)}
 
 def _cmd_inspect(args: argparse.Namespace, cfg: dict[str, Any], warnings: list[str], worker: _WorkerState | None) -> dict[str, Any]:
     with _sw_call(cfg, warnings, worker) as sw_app: return inspect.inspect_file(sw_app, _req_file(args.file), include_interferences=bool(args.include_interferences))
 def _cmd_render(args: argparse.Namespace, cfg: dict[str, Any], warnings: list[str], worker: _WorkerState | None) -> dict[str, Any]:
     with _sw_call(cfg, warnings, worker) as sw_app: return render.render_views(sw_app, _req_file(args.file), args.out_dir, views=_split_multi_tokens(args.views, ["iso", "front", "top", "right"]))
 def _cmd_export(args: argparse.Namespace, cfg: dict[str, Any], warnings: list[str], worker: _WorkerState | None) -> dict[str, Any]:
-    with _sw_call(cfg, warnings, worker) as sw_app: return export.export_file(sw_app, _req_file(args.file), args.out_dir, Path(cfg["_cad_dir"]), formats=_split_multi_tokens(args.formats, ["step"]), verify_step_flag=bool(args.verify_step))
+    src = _req_file(args.file)
+    def_fmts = ["pdf", "dxf"] if src.suffix.lower() == ".slddrw" else ["step"]
+    fmts = _split_multi_tokens(args.formats, def_fmts) if args.formats is not None else def_fmts
+    with _sw_call(cfg, warnings, worker) as sw_app:
+        return export.export_file(sw_app, src, args.out_dir, Path(cfg["_cad_dir"]), formats=fmts, verify_step_flag=bool(args.verify_step), dxf_scale_1to1=bool(getattr(args, "dxf_scale_1to1", True)))
+
+def _cmd_drawing(args: argparse.Namespace, cfg: dict[str, Any], warnings: list[str], worker: _WorkerState | None) -> dict[str, Any]:
+    task_dir = Path(args.task_dir).resolve()
+    spec = json.loads(_req_file(args.spec, "Spec file").read_text(encoding="utf-8")) if getattr(args, "spec", None) else None
+    pjson: dict[str, Any] = {}
+    if getattr(args, "params_json", None):
+        parsed = json.loads(args.params_json)
+        if not isinstance(parsed, dict):
+            raise ValueError("--params-json must decode to a JSON object")
+        pjson = parsed
+
+    pack = bool(pjson["pack"]) if ("pack" in pjson and pjson["pack"] is not None) else bool(args.pack)
+    standard = str(pjson.get("standard") or args.standard or "gb")
+    projection = pjson.get("projection") if pjson.get("projection") is not None else args.projection
+    sheet_size = str(pjson.get("sheet_size") or args.sheet_size or "auto")
+    scale = str(pjson.get("scale") or args.scale or "auto")
+    template = pjson.get("template") if pjson.get("template") is not None else args.template
+    raw_views = pjson.get("views") if pjson.get("views") is not None else args.views
+    if raw_views is None or raw_views == "auto":
+        views: str | list[str] = "auto"
+    elif isinstance(raw_views, (list, tuple)):
+        v_toks = _split_multi_tokens([str(v) for v in raw_views], ["auto"])
+        views = "auto" if v_toks == ["auto"] else v_toks
+    else:
+        v_toks = _split_multi_tokens([str(raw_views)], ["auto"])
+        views = "auto" if v_toks == ["auto"] else v_toks
+    raw_fmts = pjson.get("formats") if pjson.get("formats") is not None else args.formats
+    formats = _split_multi_tokens([str(f) for f in raw_fmts], ["slddrw", "pdf", "dxf", "png"]) if raw_fmts is not None else None
+    dxf_1to1 = bool(pjson["dxf_scale_1to1"]) if ("dxf_scale_1to1" in pjson and pjson["dxf_scale_1to1"] is not None) else bool(args.dxf_scale_1to1)
+
+    with _sw_call(cfg, warnings, worker) as sw_app:
+        return drawing.generate_drawings(
+            sw_app,
+            args.file,
+            task_dir,
+            Path(cfg["_cad_dir"]).resolve(),
+            spec=spec,
+            pack=pack,
+            standard=standard,
+            projection=projection,
+            sheet_size=sheet_size,
+            scale=scale,
+            template=template,
+            views=views,
+            sections=pjson.get("sections"),
+            details=pjson.get("details"),
+            formats=formats,
+            dxf_scale_1to1=dxf_1to1,
+            title_block=pjson.get("title_block"),
+            notes=pjson.get("notes"),
+        )
+
+def _check_expected_drawing_exports(task_dir: Path, did: str, formats: Sequence[str]) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    drawings_dir, exports_dir, images_dir = (task_dir / "drawings").resolve(), (task_dir / "exports").resolve(), (task_dir / "images").resolve()
+    f_checks: dict[str, dict[str, Any]] = {}
+    issues: list[str] = []
+    for raw_f in formats:
+        fmt = str(raw_f).strip().lower()
+        if fmt == "slddrw":
+            p = drawings_dir / f"{did}.SLDDRW"
+            ok = p.is_file() and p.stat().st_size > 0
+            f_checks["slddrw"] = {"passed": ok, "format": "slddrw", "path": str(p), "issues": [] if ok else [f"missing or empty SLDDRW: {p}"]}
+        elif fmt == "pdf":
+            f_checks["pdf"] = export.verify_pdf_file(exports_dir / f"{did}.pdf")
+        elif fmt == "dxf":
+            f_checks["dxf"] = export.verify_dxf_file(exports_dir / f"{did}.dxf")
+        elif fmt == "dwg":
+            f_checks["dwg"] = export.verify_dwg_file(exports_dir / f"{did}.dwg")
+        elif fmt == "png":
+            cand = images_dir / f"{did}_drw.png"
+            if not cand.is_file() and (exports_dir / f"{did}.png").is_file():
+                cand = exports_dir / f"{did}.png"
+            f_checks["png"] = export.verify_png_file(cand)
+        if fmt in f_checks and not f_checks[fmt]["passed"]:
+            issues.extend(f_checks[fmt].get("issues") or [f"{fmt} check failed"])
+    all_ok = all(bool(v["passed"]) for v in f_checks.values()) if f_checks else True
+    return f_checks, {"passed": all_ok, "checks": {k: bool(v["passed"]) for k, v in f_checks.items()}, "issues": issues}
 
 def _cmd_verify_readback(args: argparse.Namespace, cfg: dict[str, Any], warnings: list[str], worker: _WorkerState | None) -> dict[str, Any]:
     task_dir, spec = Path(args.task_dir).resolve(), json.loads(_req_file(args.spec, "Spec file").read_text(encoding="utf-8"))
-    models_dir, parts_out, asms_out = (task_dir / "models").resolve(), {}, {}
+    models_dir, drawings_dir = (task_dir / "models").resolve(), (task_dir / "drawings").resolve()
+    parts_out, asms_out, drawings_out = {}, {}, {}
     with _sw_call(cfg, warnings, worker) as sw_app:
         for part in spec.get("parts", []):
             pid, pf = str(part["id"]), models_dir / f"{part['id']}.SLDPRT"
@@ -175,7 +279,18 @@ def _cmd_verify_readback(args: argparse.Namespace, cfg: dict[str, Any], warnings
                 shots, mf = render.focus_interferences(sw_app, af, interfs, task_dir / "images" / "interferences") if len(interfs) > int(asm.get("expected", {}).get("max_interferences", 0)) else ([], None)
                 asms_out[aid] = {"file": str(af), "exists": True, "inspect": data, "interference_images": shots, "interferences_manifest": mf, "error": None}
             except Exception as exc: asms_out[aid] = {"file": str(af), "exists": True, "inspect": None, "interference_images": [], "interferences_manifest": None, "error": str(exc)}
-    return {"task_id": str(spec.get("meta", {}).get("task_id", "")), "parts": parts_out, "assemblies": asms_out}
+        for drw in spec.get("drawings", []):
+            did, df = str(drw["id"]), drawings_dir / f"{drw['id']}.SLDDRW"
+            req_fmts = drw.get("formats") or ["slddrw", "pdf", "dxf", "png"]
+            f_checks, drw_chk = _check_expected_drawing_exports(task_dir, did, req_fmts)
+            if not df.is_file():
+                drawings_out[did] = {"file": str(df), "exists": False, "inspect": None, "format_checks": f_checks, "drawing_check": drw_chk, "error": f"missing drawing file: {df}"}
+                continue
+            try:
+                drawings_out[did] = {"file": str(df), "exists": True, "inspect": inspect.inspect_file(sw_app, df, False), "format_checks": f_checks, "drawing_check": drw_chk, "error": None}
+            except Exception as exc:
+                drawings_out[did] = {"file": str(df), "exists": True, "inspect": None, "format_checks": f_checks, "drawing_check": drw_chk, "error": str(exc)}
+    return {"task_id": str(spec.get("meta", {}).get("task_id", "")), "parts": parts_out, "assemblies": asms_out, "drawings": drawings_out}
 
 def _cmd_finalize(args: argparse.Namespace, cfg: dict[str, Any], warnings: list[str], worker: _WorkerState | None) -> dict[str, Any]:
     del warnings
@@ -203,18 +318,33 @@ def build_parser() -> argparse.ArgumentParser:
     for name, extras in (
         ("doctor", [(("--task-dir", "--run-dir"), dict(dest="task_dir", default=None))]),
         ("session", [(("--action",), dict(required=True, choices=["start", "status", "recycle", "shutdown"]))]),
-        ("run-script", [(("--kind",), dict(required=True, choices=["part", "assembly"])), (("--script",), dict(required=True)), (("--task-dir", "--run-dir"), dict(dest="task_dir", required=True)), (("--spec",), dict(required=True))]),
+        ("run-script", [(("--kind",), dict(required=True, choices=["part", "assembly", "drawing"])), (("--script",), dict(required=True)), (("--task-dir", "--run-dir"), dict(dest="task_dir", required=True)), (("--spec",), dict(required=True))]),
         ("inspect", [(("--file",), dict(required=True)), (("--include-interferences",), dict(action="store_true"))]),
         ("verify-readback", [(("--task-dir", "--run-dir"), dict(dest="task_dir", required=True)), (("--spec",), dict(required=True))]),
         ("render", [(("--file",), dict(required=True)), (("--out-dir",), dict(required=True)), (("--views",), dict(nargs="+", default=["iso", "front", "top", "right"]))]),
-        ("export", [(("--file",), dict(required=True)), (("--out-dir",), dict(required=True)), (("--formats",), dict(nargs="+", default=["step"])), (("--verify-step",), dict(type=_parse_bool, default=True))]),
+        ("export", [(("--file",), dict(required=True)), (("--out-dir",), dict(required=True)), (("--formats",), dict(nargs="+", default=None)), (("--verify-step",), dict(type=_parse_bool, default=True)), (("--dxf-scale-1to1",), dict(type=_parse_bool, default=True))]),
+        ("drawing", [
+            (("--file",), dict(required=True)),
+            (("--task-dir", "--run-dir"), dict(dest="task_dir", required=True)),
+            (("--spec",), dict(default=None)),
+            (("--params-json",), dict(default=None)),
+            (("--pack",), dict(action="store_true")),
+            (("--standard",), dict(default="gb")),
+            (("--projection",), dict(default=None)),
+            (("--sheet-size",), dict(default="auto")),
+            (("--scale",), dict(default="auto")),
+            (("--template",), dict(default=None)),
+            (("--views",), dict(nargs="+", default=None)),
+            (("--formats",), dict(nargs="+", default=None)),
+            (("--dxf-scale-1to1",), dict(type=_parse_bool, default=True)),
+        ]),
         ("finalize", [(("--task-dir", "--run-dir"), dict(dest="task_dir", required=True)), (("--shutdown",), dict(action="store_true"))]),
     ):
         p = sub.add_parser(name); p.add_argument("--config", required=True)
         for flags, kw in extras: p.add_argument(*flags, **kw)
     return parser
 
-_DISPATCH = {"doctor": _cmd_doctor, "session": _cmd_session, "run-script": _cmd_run_script, "inspect": _cmd_inspect, "verify-readback": _cmd_verify_readback, "render": _cmd_render, "export": _cmd_export, "finalize": _cmd_finalize}
+_DISPATCH = {"doctor": _cmd_doctor, "session": _cmd_session, "run-script": _cmd_run_script, "inspect": _cmd_inspect, "verify-readback": _cmd_verify_readback, "render": _cmd_render, "export": _cmd_export, "drawing": _cmd_drawing, "finalize": _cmd_finalize}
 
 def run_cli(argv: Sequence[str] | None = None, parser: argparse.ArgumentParser | None = None, worker: _WorkerState | None = None) -> tuple[int, dict[str, Any]]:
     try: args = (parser if parser is not None else build_parser()).parse_args(list(argv) if argv is not None else None)
@@ -228,7 +358,7 @@ def run_cli(argv: Sequence[str] | None = None, parser: argparse.ArgumentParser |
         return (0, {"ok": True, "command": cmd, "data": data, "error": None, "warnings": warnings})
     except Exception as exc:
         if worker is not None and any(tag in str(exc).lower() for tag in _RPC_DISCONNECT): worker.clear_sw()
-        code = 2 if (cmd in ("inspect", "render", "export") and isinstance(exc, ValueError)) else 1
+        code = 2 if (cmd in ("inspect", "render", "export", "drawing") and isinstance(exc, ValueError)) else 1
         return (code, {"ok": False, "command": cmd, "data": None, "error": {"code": type(exc).__name__.upper(), "message": str(exc), "traceback": traceback.format_exc()}, "warnings": warnings})
 
 @contextlib.contextmanager

@@ -13,11 +13,29 @@ from . import com_safe, compat
 _ROT_PID_RE = re.compile(r"SolidWorks_PID_(\d+)(?!\d)")
 _PROC_Q, _PROC_TERM, _SYNC, _DETACHED = 0x1000, 0x0001, 0x00100000, 0x00000208
 _DLLS: dict[str, ctypes.WinDLL] = {}
-_PREF_FILES = ("sw_pref_orig.txt", "sw_export_prefs_orig.json", "sw_anim_prefs_orig.json")
+_PREF_FILES = ("sw_pref_orig.txt", "sw_export_prefs_orig.json", "sw_anim_prefs_orig.json", "sw_dxf_prefs_orig.json", "sw_img_prefs_orig.json")
 _PREF_METHODS = {"int": ("GetUserPreferenceIntegerValue", "SetUserPreferenceIntegerValue", int), "double": ("GetUserPreferenceDoubleValue", "SetUserPreferenceDoubleValue", float), "bool": ("GetUserPreferenceToggle", "SetUserPreferenceToggle", bool)}
 
 def _export_prefs() -> tuple[tuple[int, str], ...]:
     return ((com_safe.SW_PREF_INT_STEP_AP, "int"), (com_safe.SW_PREF_TOGGLE_STEP_EXPORT_FACE_EDGE_PROPS, "bool"), (com_safe.SW_PREF_TOGGLE_STEP_EXPORT_APPEARANCES, "bool"))
+def _dxf_prefs() -> tuple[tuple[int, str], ...]:
+    return (
+        (com_safe.SW_PREF_INT_DXF_OUTPUT_NO_SCALE, "int"),
+        (com_safe.SW_PREF_DBL_DXF_OUTPUT_SCALE_FACTOR, "double"),
+        (com_safe.SW_PREF_INT_DXF_VERSION, "int"),
+        (com_safe.SW_PREF_INT_DXF_MULTI_SHEET_OPTION, "int"),
+        (com_safe.SW_PREF_TOGGLE_DXF_DONT_SHOW_MAP, "bool"),
+        (com_safe.SW_PREF_TOGGLE_DXF_MAPPING, "bool"),
+    )
+def _img_prefs() -> tuple[tuple[int, str], ...]:
+    return (
+        (com_safe.SW_PREF_INT_TIFF_SCREEN_OR_PRINT, "int"),
+        (com_safe.SW_PREF_INT_TIFF_IMAGE_TYPE, "int"),
+        (com_safe.SW_PREF_INT_TIFF_PRINT_DPI, "int"),
+        (com_safe.SW_PREF_TOGGLE_TIFF_USE_SHEET_SIZE, "bool"),
+        (com_safe.SW_PREF_TOGGLE_TIFF_SCALE_TO_FIT, "bool"),
+        (com_safe.SW_PREF_TOGGLE_TIFF_ALL_SHEETS, "bool"),
+    )
 def _anim_prefs() -> tuple[tuple[int, str], ...]:
     return ((com_safe.SW_PREF_TOGGLE_AUTO_NORMAL_TO_SKETCH, "bool"), (com_safe.SW_PREF_DBL_VIEW_ANIM_SPEED, "double"), (com_safe.SW_PREF_DBL_MATE_ANIM_SPEED, "double"), (com_safe.SW_PREF_DBL_VIEW_TRANS_HIDE_SHOW, "double"), (com_safe.SW_PREF_DBL_VIEW_TRANS_ISOLATE, "double"))
 
@@ -172,6 +190,48 @@ def _restore_json_prefs(sw_app: Any, path: Path, spec: tuple[tuple[int, str], ..
     path.unlink(); return True
 def backup_export_prefs(sw_app: Any, cad_dir: Path) -> None: _backup_json_prefs(sw_app, cad_dir / "sw_export_prefs_orig.json", _export_prefs(), True)
 def restore_export_prefs(sw_app: Any, cad_dir: Path) -> bool: return _restore_json_prefs(sw_app, cad_dir / "sw_export_prefs_orig.json", _export_prefs(), "STEP export preferences")
+def backup_dxf_prefs(sw_app: Any, cad_dir: Path) -> None: _backup_json_prefs(sw_app, cad_dir / "sw_dxf_prefs_orig.json", _dxf_prefs(), True)
+def restore_dxf_prefs(sw_app: Any, cad_dir: Path) -> bool: return _restore_json_prefs(sw_app, cad_dir / "sw_dxf_prefs_orig.json", _dxf_prefs(), "DXF export preferences")
+def configure_dxf_export_prefs(sw_app: Any, cad_dir: Path, scale_1to1: bool = True, multi_sheet: bool = False) -> None:
+    backup_dxf_prefs(sw_app, cad_dir)
+    _set_pref(sw_app, com_safe.SW_PREF_INT_DXF_OUTPUT_NO_SCALE, "int", 1 if scale_1to1 else 0)
+    _set_pref(sw_app, com_safe.SW_PREF_DBL_DXF_OUTPUT_SCALE_FACTOR, "double", 1.0)
+    _set_pref(sw_app, com_safe.SW_PREF_INT_DXF_MULTI_SHEET_OPTION, "int", com_safe.SW_DXF_MULTI_SHEET if multi_sheet else com_safe.SW_DXF_ACTIVE_SHEET_ONLY)
+    _set_pref(sw_app, com_safe.SW_PREF_TOGGLE_DXF_DONT_SHOW_MAP, "bool", True)
+    _set_pref(sw_app, com_safe.SW_PREF_TOGGLE_DXF_MAPPING, "bool", False)
+def backup_img_prefs(sw_app: Any, cad_dir: Path) -> None: _backup_json_prefs(sw_app, cad_dir / "sw_img_prefs_orig.json", _img_prefs(), True)
+def restore_img_prefs(sw_app: Any, cad_dir: Path) -> bool:
+    path, spec = cad_dir / "sw_img_prefs_orig.json", _img_prefs()
+    if not path.is_file(): return True
+    if sw_app is None: raise RuntimeError("Cannot restore drawing image print-capture preferences: SolidWorks instance unavailable")
+    vals = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(vals, list) or len(vals) != len(spec): raise ValueError(f"Invalid {path.name} contents: {vals!r}")
+    exp = [_PREF_METHODS[t][2](v) for (_, t), v in zip(spec, vals)]
+    by_key = {k: (t, v) for (k, t), v in zip(spec, exp)}
+    # Restore swTiffPrintDPI FIRST while still in print-capture mode, skipping uninitialized sentinel (< 50, e.g. 1)
+    dpi_k, mode_k = com_safe.SW_PREF_INT_TIFF_PRINT_DPI, com_safe.SW_PREF_INT_TIFF_SCREEN_OR_PRINT
+    orig_dpi = int(by_key[dpi_k][1])
+    if orig_dpi >= 50:
+        _set_pref(sw_app, dpi_k, "int", orig_dpi)
+    for (k, t), v in zip(spec, exp):
+        if k not in (dpi_k, mode_k): _set_pref(sw_app, k, t, v)
+    _set_pref(sw_app, mode_k, "int", by_key[mode_k][1])
+    got = [_get_pref(sw_app, k, t) for k, t in spec]
+    ok = all(
+        (True if (k == dpi_k and orig_dpi < 50) else (abs(g - e) <= 1e-6 if t == "double" else g == e))
+        for (k, t), g, e in zip(spec, got, exp)
+    )
+    if not ok:
+        raise RuntimeError(f"drawing image print-capture preferences readback mismatch: expected {exp}, got {got}")
+    path.unlink(); return True
+def configure_img_export_prefs(sw_app: Any, cad_dir: Path, dpi: int = 200) -> None:
+    backup_img_prefs(sw_app, cad_dir)
+    _set_pref(sw_app, com_safe.SW_PREF_INT_TIFF_SCREEN_OR_PRINT, "int", 1)
+    _set_pref(sw_app, com_safe.SW_PREF_INT_TIFF_IMAGE_TYPE, "int", com_safe.SW_TIFF_IMAGE_RGB)
+    _set_pref(sw_app, com_safe.SW_PREF_INT_TIFF_PRINT_DPI, "int", int(dpi))
+    _set_pref(sw_app, com_safe.SW_PREF_TOGGLE_TIFF_USE_SHEET_SIZE, "bool", True)
+    _set_pref(sw_app, com_safe.SW_PREF_TOGGLE_TIFF_SCALE_TO_FIT, "bool", True)
+    _set_pref(sw_app, com_safe.SW_PREF_TOGGLE_TIFF_ALL_SHEETS, "bool", False)
 def backup_and_disable_anim_prefs(sw_app: Any, cad_dir: Path) -> None:
     with suppress(Exception):
         ap = _anim_prefs()
@@ -180,7 +240,7 @@ def backup_and_disable_anim_prefs(sw_app: Any, cad_dir: Path) -> None:
 def restore_anim_prefs(sw_app: Any, cad_dir: Path) -> bool: return _restore_json_prefs(sw_app, cad_dir / "sw_anim_prefs_orig.json", _anim_prefs(), "animation preferences")
 def restore_all_prefs(sw_app: Any, cad_dir: Path) -> bool:
     errs = []
-    for fn in (restore_dim_pref, restore_export_prefs, restore_anim_prefs):
+    for fn in (restore_dim_pref, restore_export_prefs, restore_dxf_prefs, restore_img_prefs, restore_anim_prefs):
         try: fn(sw_app, cad_dir)
         except Exception as exc: errs.append(str(exc))
     if errs: raise RuntimeError("; ".join(errs))
@@ -271,6 +331,8 @@ def connect(config: dict[str, Any], cad_dir: str | Path | None = None, warnings:
             w = f"Connected SolidWorks {sw_year} ({rev_str}) is outside tested range {compat.MIN_SUPPORTED_YEAR}-{compat.MAX_SUPPORTED_YEAR}"
             if warnings is not None: warnings.append(w)
         restore_export_prefs(sw_app, cdir)
+        restore_dxf_prefs(sw_app, cdir)
+        restore_img_prefs(sw_app, cdir)
         backup_and_disable_dim_pref(sw_app, cdir)
         backup_and_disable_anim_prefs(sw_app, cdir)
         return sw_app, _info("start", cdir, f"Connected to dedicated SolidWorks {sw_year or ''} PID {pid}".replace("  ", " "), running=True, owned=True, pid=pid, creation_filetime=str(ct), memory_gb=get_process_memory_gb(pid), rot_connected=True, prefs_restored=False, started_new=started_new, sw_year=sw_year, revision=rev_str, prog_id=prog_id)

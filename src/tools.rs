@@ -1,5 +1,6 @@
 use crate::config::{
-    check_baseline_doctor_path, check_spec_model_paths, config_file_path, resolve_model_file,
+    check_baseline_doctor_path, check_model_paths, check_spec_model_paths, config_file_path,
+    resolve_model_file, runs_root, sanitize_stem_base, sanitize_task_stem,
     validate_path_no_traversal, AppConfig, PathLengthStatus,
 };
 use crate::runner::{runner_args, RunnerEnvelope, RunnerError, RunnerPool, ScratchScriptGuard};
@@ -7,7 +8,7 @@ use crate::session::{fast_offline_session_response, SwSessionLock};
 use crate::spec::{atomic_write_string, SpecDoc, SpecGateError, SpecManager};
 use crate::verify;
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -57,6 +58,20 @@ impl ToolOutcome {
     }
 }
 
+fn deser_opt_string_or_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(vec![s])),
+        Some(Value::Array(arr)) => arr
+            .into_iter()
+            .map(|x| x.as_str().map(str::to_string).ok_or_else(|| serde::de::Error::custom("views items must be strings")))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map(Some),
+        _ => Err(serde::de::Error::custom("views must be a string ('auto') or array of strings")),
+    }
+}
+
 #[derive(Debug, Deserialize)] pub struct DoctorParams { pub task_id: Option<String> }
 #[derive(Debug, Deserialize)] pub struct SessionParams { pub action: String }
 #[derive(Debug, Deserialize)] pub struct SpecInitParams { pub spec: Value }
@@ -65,6 +80,27 @@ impl ToolOutcome {
 #[derive(Debug, Deserialize)] pub struct VerifyParams { pub task_id: Option<String> }
 #[derive(Debug, Deserialize)] pub struct RenderParams { pub file: String, pub views: Option<Vec<String>>, pub task_id: Option<String> }
 #[derive(Debug, Deserialize)] pub struct ExportParams { pub file: String, pub formats: Option<Vec<String>>, pub verify_step: Option<bool>, pub task_id: Option<String> }
+#[derive(Debug, Clone, Deserialize)]
+pub struct DrawingParams {
+    pub file: String,
+    pub task_id: Option<String>,
+    pub out_dir: Option<String>,
+    #[serde(default)]
+    pub pack: bool,
+    pub standard: Option<String>,
+    pub projection: Option<String>,
+    pub sheet_size: Option<String>,
+    pub scale: Option<String>,
+    pub template: Option<String>,
+    #[serde(default, deserialize_with = "deser_opt_string_or_vec")]
+    pub views: Option<Vec<String>>,
+    pub sections: Option<Vec<Value>>,
+    pub details: Option<Vec<Value>>,
+    pub formats: Option<Vec<String>>,
+    pub dxf_scale_1to1: Option<bool>,
+    pub title_block: Option<Value>,
+    pub notes: Option<Vec<String>>,
+}
 #[derive(Debug, Deserialize)] pub struct FinalizeParams { pub task_id: Option<String>, #[serde(default)] pub shutdown: bool }
 
 async fn with_gated<F, Fut>(state: &AppState, task_id: Option<&str>, f: F) -> ToolOutcome
@@ -118,8 +154,15 @@ pub async fn cad_doctor(state: &AppState, params: DoctorParams) -> ToolOutcome {
 
     let path_check = match (&resolved_task, task_dir.as_ref()) {
         (Some(tid), Some(tdir)) if tdir.join("spec.json").is_file() => state.spec_manager.enforce_gate(Some(tid))
-            .map(|(_, _, _, d)| (d.parts.into_iter().map(|p| p.id).collect::<Vec<_>>(), d.assemblies.into_iter().map(|a| a.id).collect::<Vec<_>>()))
-            .map_or_else(|_| check_baseline_doctor_path(&state.repo_root, &state.config), |(ps, asms)| check_spec_model_paths(&state.repo_root, &state.config, tid, &ps, &asms)),
+            .map(|(_, _, _, d)| (
+                d.parts.into_iter().map(|p| p.id).collect::<Vec<_>>(),
+                d.assemblies.into_iter().map(|a| a.id).collect::<Vec<_>>(),
+                d.drawings.into_iter().map(|drw| drw.id).collect::<Vec<_>>(),
+            ))
+            .map_or_else(
+                |_| check_baseline_doctor_path(&state.repo_root, &state.config),
+                |(ps, asms, drws)| check_spec_model_paths(&state.repo_root, &state.config, tid, &ps, &asms, &drws),
+            ),
         _ => check_baseline_doctor_path(&state.repo_root, &state.config),
     };
     let (path_val, path_ok) = match path_check {
@@ -189,7 +232,8 @@ pub async fn cad_spec_init(state: &AppState, params: SpecInitParams) -> ToolOutc
     match state.spec_manager.init_spec(input) {
         Ok(r) => ToolOutcome::ok(json!({
             "ok": true, "task_id": r.task_id, "task_dir": r.task_dir, "spec_path": r.spec_path,
-            "part_ids": r.part_ids, "assembly_ids": r.assembly_ids, "path_check": r.path_check,
+            "part_ids": r.part_ids, "assembly_ids": r.assembly_ids, "drawing_ids": r.drawing_ids,
+            "path_check": r.path_check,
         })),
         Err(e) => ToolOutcome::from_gate_error(e),
     }
@@ -197,12 +241,16 @@ pub async fn cad_spec_init(state: &AppState, params: SpecInitParams) -> ToolOutc
 
 pub async fn cad_run_script(state: &AppState, params: RunScriptParams) -> ToolOutcome {
     let kind = params.kind.trim().to_ascii_lowercase();
-    if !matches!(kind.as_str(), "part" | "assembly") {
-        return ToolOutcome::code_err("INVALID_PARAMS", format!("Invalid kind '{}'; expected 'part' or 'assembly'", params.kind));
+    if !matches!(kind.as_str(), "part" | "assembly" | "drawing") {
+        return ToolOutcome::code_err("INVALID_PARAMS", format!("Invalid kind '{}'; expected 'part', 'assembly', or 'drawing'", params.kind));
     }
     if params.script.trim().is_empty() { return ToolOutcome::code_err("INVALID_PARAMS", "script cannot be empty"); }
 
     with_gated(state, params.task_id.as_deref(), |task_id, task_dir, spec_path, _| async move {
+        let drawings_dir = task_dir.join("drawings");
+        if let Err(e) = std::fs::create_dir_all(&drawings_dir) {
+            return ToolOutcome::code_err("IO_ERROR", e.to_string());
+        }
         let guard = match ScratchScriptGuard::create(&task_dir, &params.script) {
             Ok(g) => g,
             Err(e) => return ToolOutcome::code_err("SCRATCH_ERROR", e.to_string()),
@@ -210,11 +258,13 @@ pub async fn cad_run_script(state: &AppState, params: RunScriptParams) -> ToolOu
         let extra_env = [
             ("SWORKS_RUN_DIR", task_dir.display().to_string()),
             ("SWORKS_MODELS_DIR", task_dir.join("models").display().to_string()),
+            ("SWORKS_DRAWINGS_DIR", drawings_dir.display().to_string()),
             ("SWORKS_SPEC_PATH", spec_path.display().to_string()),
             ("SWORKS_KIND", kind.clone()),
             ("SWORKS_TASK_ID", task_id.clone()),
             ("SW_CAD_RUN_DIR", task_dir.display().to_string()),
             ("SW_CAD_MODELS_DIR", task_dir.join("models").display().to_string()),
+            ("SW_CAD_DRAWINGS_DIR", drawings_dir.display().to_string()),
             ("SW_CAD_SPEC_PATH", spec_path.display().to_string()),
             ("SW_CAD_KIND", kind.clone()),
             ("SW_CAD_TASK_ID", task_id.clone()),
@@ -292,12 +342,66 @@ pub async fn cad_render(state: &AppState, params: RenderParams) -> ToolOutcome {
 }
 
 pub async fn cad_export(state: &AppState, params: ExportParams) -> ToolOutcome {
+    if let Err(e) = validate_path_no_traversal(&params.file) {
+        return ToolOutcome::code_err("INVALID_PATH", e.to_string());
+    }
+    let is_drawing = params.file.trim().to_ascii_lowercase().ends_with(".slddrw");
+    if is_drawing {
+        let formats: Vec<String> = params
+            .formats
+            .filter(|f| !f.is_empty())
+            .map(|v| v.into_iter().map(|s| s.trim().to_ascii_lowercase()).collect())
+            .unwrap_or_else(|| vec!["pdf".into(), "dxf".into()]);
+        if let Some(bad) = formats.iter().find(|f| !matches!(f.as_str(), "pdf" | "dxf" | "dwg" | "png")) {
+            return ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported drawing export format '{bad}'; expected pdf|dxf|dwg|png"));
+        }
+        if params.task_id.is_some() {
+            return with_gated(state, params.task_id.as_deref(), |task_id, task_dir, _, _| async move {
+                let file = match resolve_existing_file(state, Some(&task_id), &params.file) { Ok(p) => p, Err(o) => return o };
+                let out_dir = task_dir.join("exports");
+                run_drawing_export(state, &file, &out_dir, formats, json!({ "task_id": task_id, "file": file.display().to_string() })).await
+            }).await;
+        }
+        let lock = match state.sw_lock.acquire().await {
+            Ok(l) => l,
+            Err(e) => return ToolOutcome::code_err("LOCK_ERROR", e.to_string()),
+        };
+        let linked = state.spec_manager.enforce_gate(None).ok().and_then(|(tid, tdir, _, _)| {
+            let cand = resolve_model_file(&state.repo_root, &state.config, Some(&tid), &params.file).ok()?;
+            (cand.is_file() && cand.starts_with(&tdir)).then_some((tid, tdir, cand))
+        });
+        let out = if let Some((tid, tdir, cand)) = linked {
+            let out_dir = tdir.join("exports");
+            run_drawing_export(state, &cand, &out_dir, formats, json!({ "task_id": tid, "file": cand.display().to_string() })).await
+        } else {
+            let active_tid = state.spec_manager.enforce_gate(None).ok().map(|t| t.0);
+            match resolve_existing_file(state, None, &params.file)
+                .or_else(|e| match active_tid.as_deref() {
+                    Some(tid) => resolve_existing_file(state, Some(tid), &params.file),
+                    None => Err(e),
+                })
+            {
+                Ok(file) => {
+                    let parent = file.parent().unwrap_or(&state.repo_root);
+                    let out_dir = if parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("drawings")) {
+                        parent.parent().unwrap_or(parent).join("exports")
+                    } else {
+                        parent.join("exports")
+                    };
+                    run_drawing_export(state, &file, &out_dir, formats, json!({ "file": file.display().to_string() })).await
+                }
+                Err(o) => o,
+            }
+        };
+        lock.release().await;
+        return out;
+    }
+
     let formats: Vec<String> = params.formats.filter(|f| !f.is_empty())
         .map(|v| v.into_iter().map(|s| s.to_ascii_lowercase()).collect()).unwrap_or_else(|| vec!["step".into()]);
     if let Some(bad) = formats.iter().find(|f| !matches!(f.as_str(), "step" | "stl")) {
-        return ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported export format '{bad}'; v1 supports step, stl"));
+        return ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported export format '{bad}'; 3D models support step, stl"));
     }
-    if let Err(e) = validate_path_no_traversal(&params.file) { return ToolOutcome::code_err("INVALID_PATH", e.to_string()); }
 
     with_gated(state, params.task_id.as_deref(), |task_id, task_dir, _, _| async move {
         let file = match resolve_existing_file(state, Some(&task_id), &params.file) { Ok(p) => p, Err(o) => return o };
@@ -316,6 +420,270 @@ pub async fn cad_export(state: &AppState, params: ExportParams) -> ToolOutcome {
             other => runner_to_outcome(other, extra),
         }
     }).await
+}
+
+async fn run_drawing_export(state: &AppState, file: &Path, out_dir: &Path, formats: Vec<String>, extra: Value) -> ToolOutcome {
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        return ToolOutcome::code_err("IO_ERROR", e.to_string());
+    }
+    let mut args = runner_args(&state.repo_root, "export", &[("--file", file.display().to_string()), ("--out-dir", out_dir.display().to_string())], &[]);
+    args.push("--formats".into());
+    args.extend(formats);
+    args.extend(["--verify-step".into(), "false".into()]);
+    match state.run_py(&args, &[], state.config.python_timeout_secs).await {
+        Ok((env, _)) if env.ok && has_failed_drawing_check(env.data.as_ref()) => {
+            ToolOutcome::err(merge(json!({ "ok": false, "code": "DRAWING_CHECK_FAILED", "data": env.data, "warnings": env.warnings }), extra))
+        }
+        other => runner_to_outcome(other, extra),
+    }
+}
+
+fn is_supported_drawing_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "sldprt" | "sldasm" | "step" | "stp"))
+}
+
+pub async fn cad_drawing(state: &AppState, params: DrawingParams) -> ToolOutcome {
+    let raw_file = params.file.trim();
+    if raw_file.is_empty() {
+        return ToolOutcome::code_err("INVALID_PATH", "File path cannot be empty");
+    }
+    let is_all = raw_file.eq_ignore_ascii_case("all");
+    if !is_all {
+        if let Err(e) = validate_path_no_traversal(raw_file) {
+            return ToolOutcome::code_err("INVALID_PATH", e.to_string());
+        }
+    }
+    if let Some(od) = params.out_dir.as_deref() {
+        if let Err(e) = validate_path_no_traversal(od) {
+            return ToolOutcome::code_err("INVALID_PATH", e.to_string());
+        }
+    }
+    if let Some(tpl) = params.template.as_deref() {
+        if let Err(e) = validate_path_no_traversal(tpl) {
+            return ToolOutcome::code_err("INVALID_PATH", e.to_string());
+        }
+    }
+
+    let standard = params
+        .standard
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "gb".into());
+    if !matches!(standard.as_str(), "gb" | "iso" | "ansi") {
+        return ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported standard '{standard}'; expected gb|iso|ansi"));
+    }
+
+    let projection = match params.projection.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(p) if matches!(p.as_str(), "first_angle" | "third_angle") => Some(p),
+        Some(bad) => return ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported projection '{bad}'; expected first_angle|third_angle")),
+    };
+
+    let sheet_size = match params.sheet_size.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => "auto".into(),
+        Some(s) if s.eq_ignore_ascii_case("auto") => "auto".into(),
+        Some(s) => {
+            let up = s.to_ascii_uppercase();
+            if !matches!(up.as_str(), "A4" | "A3" | "A2" | "A1" | "A0") {
+                return ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported sheet_size '{s}'; expected auto|A4|A3|A2|A1|A0"));
+            }
+            up
+        }
+    };
+
+    let scale = params
+        .scale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string();
+
+    let normalized_views = match params.views.as_ref().filter(|v| !v.is_empty()) {
+        None => None,
+        Some(vs) => {
+            let mut out = Vec::with_capacity(vs.len());
+            for v in vs {
+                let low = v.trim().to_ascii_lowercase();
+                if !matches!(low.as_str(), "auto" | "front" | "back" | "top" | "bottom" | "left" | "right" | "iso") {
+                    return ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported view '{v}'; expected auto|front|back|top|bottom|left|right|iso"));
+                }
+                out.push(low);
+            }
+            Some(out)
+        }
+    };
+
+    let formats: Vec<String> = match params.formats.as_ref().filter(|f| !f.is_empty()) {
+        None => vec!["slddrw".into(), "pdf".into(), "dxf".into(), "png".into()],
+        Some(fs) => {
+            let mut out = Vec::with_capacity(fs.len());
+            for f in fs {
+                let low = f.trim().to_ascii_lowercase();
+                if !matches!(low.as_str(), "slddrw" | "pdf" | "dxf" | "dwg" | "png") {
+                    return ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported drawing format '{f}'; expected slddrw|pdf|dxf|dwg|png"));
+                }
+                out.push(low);
+            }
+            out
+        }
+    };
+    let dxf_scale_1to1 = params.dxf_scale_1to1.unwrap_or(true);
+
+    if params.task_id.is_some() || is_all {
+        if let Err(e) = state.spec_manager.enforce_gate(params.task_id.as_deref()) {
+            return ToolOutcome::from_gate_error(e);
+        }
+    }
+
+    let lock = match state.sw_lock.acquire().await {
+        Ok(l) => l,
+        Err(e) => return ToolOutcome::code_err("LOCK_ERROR", e.to_string()),
+    };
+
+    let resolved_ctx: Result<(Option<String>, PathBuf, Option<PathBuf>, String), ToolOutcome> = (|| {
+        if params.task_id.is_some() || is_all {
+            let (tid, tdir, spath, _) = state.spec_manager.enforce_gate(params.task_id.as_deref()).map_err(ToolOutcome::from_gate_error)?;
+            let resolved_file = if is_all {
+                "all".to_string()
+            } else {
+                if !is_supported_drawing_source(Path::new(raw_file)) {
+                    return Err(ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported 3D source file '{raw_file}'; expected .SLDPRT, .SLDASM, .STEP, or .STP")));
+                }
+                resolve_existing_file(state, Some(&tid), raw_file)?.display().to_string()
+            };
+            for sub in ["models", "drawings", "exports", "images", ".scratch"] {
+                std::fs::create_dir_all(tdir.join(sub)).map_err(|e| ToolOutcome::code_err("IO_ERROR", e.to_string()))?;
+            }
+            return Ok((Some(tid), tdir, Some(spath), resolved_file));
+        }
+
+        if !is_supported_drawing_source(Path::new(raw_file)) {
+            return Err(ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported 3D source file '{raw_file}'; expected .SLDPRT, .SLDASM, .STEP, or .STP")));
+        }
+
+        if params.out_dir.is_none() {
+            if let Ok((active_tid, active_tdir, active_spath, _)) = state.spec_manager.enforce_gate(None) {
+                if let Ok(cand) = resolve_model_file(&state.repo_root, &state.config, Some(&active_tid), raw_file) {
+                    if cand.is_file() && cand.starts_with(&active_tdir) {
+                        for sub in ["models", "drawings", "exports", "images", ".scratch"] {
+                            std::fs::create_dir_all(active_tdir.join(sub)).map_err(|e| ToolOutcome::code_err("IO_ERROR", e.to_string()))?;
+                        }
+                        return Ok((Some(active_tid), active_tdir, Some(active_spath), cand.display().to_string()));
+                    }
+                }
+            }
+        }
+
+        // Standalone Spec-free mode
+        let src_file = resolve_existing_file(state, None, raw_file)?;
+        if !is_supported_drawing_source(&src_file) {
+            return Err(ToolOutcome::code_err("INVALID_PARAMS", format!("Unsupported 3D source file '{}'; expected .SLDPRT, .SLDASM, .STEP, or .STP", src_file.display())));
+        }
+        let raw_stem = src_file.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+        let safe_stem = sanitize_stem_base(raw_stem);
+        let safe_task_name = sanitize_task_stem(raw_stem);
+        let task_dir = match params.out_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(od) => {
+                let p = Path::new(od);
+                if p.is_absolute() { p.to_path_buf() } else { state.repo_root.join(p) }
+            }
+            None => runs_root(&state.repo_root, &state.config).join(&safe_task_name),
+        };
+
+        let mut check_targets = vec![task_dir.join("drawings").join(format!("{safe_stem}.SLDDRW"))];
+        if raw_stem != safe_stem && !raw_stem.is_empty() {
+            check_targets.push(task_dir.join("drawings").join(format!("{raw_stem}.SLDDRW")));
+        }
+        let pc = check_model_paths(&check_targets).map_err(|e| ToolOutcome::code_err("PATH_CHECK_ERROR", e.to_string()))?;
+        if pc.status == PathLengthStatus::Fail {
+            return Err(ToolOutcome::err(json!({
+                "ok": false,
+                "code": "MAX_PATH_EXCEEDED",
+                "message": format!("Predicted drawing path exceeds Win32 ANSI MAX_PATH (260 bytes): {} bytes (ACP={})", pc.max_bytes, pc.acp),
+                "path_check": pc,
+            })));
+        }
+        for sub in ["models", "drawings", "exports", "images", ".scratch"] {
+            std::fs::create_dir_all(task_dir.join(sub)).map_err(|e| ToolOutcome::code_err("IO_ERROR", e.to_string()))?;
+        }
+        Ok((None, task_dir, None, src_file.display().to_string()))
+    })();
+
+    let (task_id_opt, task_dir, spec_path_opt, resolved_file) = match resolved_ctx {
+        Ok(ctx) => ctx,
+        Err(out) => {
+            lock.release().await;
+            return out;
+        }
+    };
+
+    let resolved_template = params.template.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|t| {
+        let p = Path::new(t);
+        if p.is_absolute() {
+            p.display().to_string()
+        } else {
+            let cand = state.repo_root.join(p);
+            if cand.exists() { cand.display().to_string() } else { t.to_string() }
+        }
+    });
+
+    let mut opts = serde_json::Map::new();
+    opts.insert("pack".into(), Value::Bool(params.pack));
+    opts.insert("standard".into(), Value::String(standard));
+    if let Some(proj) = projection {
+        opts.insert("projection".into(), Value::String(proj));
+    }
+    opts.insert("sheet_size".into(), Value::String(sheet_size));
+    opts.insert("scale".into(), Value::String(scale));
+    if let Some(tpl) = resolved_template {
+        opts.insert("template".into(), Value::String(tpl));
+    }
+    if let Some(vs) = normalized_views {
+        opts.insert("views".into(), json!(vs));
+    }
+    if let Some(secs) = params.sections {
+        opts.insert("sections".into(), Value::Array(secs));
+    }
+    if let Some(dets) = params.details {
+        opts.insert("details".into(), Value::Array(dets));
+    }
+    opts.insert("formats".into(), json!(formats));
+    opts.insert("dxf_scale_1to1".into(), Value::Bool(dxf_scale_1to1));
+    if let Some(tb) = params.title_block {
+        opts.insert("title_block".into(), tb);
+    }
+    if let Some(notes) = params.notes {
+        opts.insert("notes".into(), json!(notes));
+    }
+    let params_json = Value::Object(opts).to_string();
+
+    let mut pairs = vec![
+        ("--file", resolved_file),
+        ("--task-dir", task_dir.display().to_string()),
+        ("--params-json", params_json),
+    ];
+    if let Some(sp) = spec_path_opt {
+        pairs.push(("--spec", sp.display().to_string()));
+    }
+    let args = runner_args(&state.repo_root, "drawing", &pairs, &[]);
+    let py_res = state.run_py(&args, &[], state.config.python_timeout_secs).await;
+    lock.release().await;
+
+    let extra = json!({
+        "task_id": task_id_opt,
+        "task_dir": task_dir.display().to_string(),
+    });
+    match py_res {
+        Ok((env, _)) if env.ok && has_failed_drawing_check(env.data.as_ref()) => ToolOutcome::err(merge(
+            json!({ "ok": false, "code": "DRAWING_CHECK_FAILED", "data": env.data, "warnings": env.warnings }),
+            extra,
+        )),
+        other => runner_to_outcome(other, extra),
+    }
 }
 
 pub async fn cad_finalize(state: &AppState, params: FinalizeParams) -> ToolOutcome {
@@ -355,7 +723,13 @@ pub(crate) fn finalize_workspace(
     let manifest_val = json!({
         "task_id": task_id, "name": spec_name, "finalized_at": Utc::now().to_rfc3339(),
         "spec_path": spec_path.display().to_string(), "scratch_removed": !scratch_dir.exists(), "shutdown": shutdown,
-        "artifacts": { "models": list_files_rel(task_dir, "models"), "exports": list_files_rel(task_dir, "exports"), "checks": list_files_rel(task_dir, "checks"), "images": list_files_rel(task_dir, "images") },
+        "artifacts": {
+            "models": list_files_rel(task_dir, "models"),
+            "drawings": list_files_rel(task_dir, "drawings"),
+            "exports": list_files_rel(task_dir, "exports"),
+            "checks": list_files_rel(task_dir, "checks"),
+            "images": list_files_rel(task_dir, "images"),
+        },
         "runner": runner_data,
     });
     atomic_write_string(&manifest_path, &serde_json::to_string_pretty(&manifest_val).unwrap_or_default())
@@ -390,6 +764,24 @@ fn has_failed_step_check(verify_step: bool, data: Option<&Value>) -> bool {
     })
 }
 
+fn is_drawing_check_failed(chk: &Value) -> bool {
+    chk.get("passed").or_else(|| chk.get("ok")).and_then(Value::as_bool) == Some(false)
+}
+
+fn has_failed_drawing_check(data: Option<&Value>) -> bool {
+    let Some(d) = data else { return false; };
+    if d.get("drawing_check").is_some_and(is_drawing_check_failed) {
+        return true;
+    }
+    let exports_bad = d.get("exports").and_then(Value::as_array).is_some_and(|arr| {
+        arr.iter().any(|item| item.get("drawing_check").is_some_and(is_drawing_check_failed))
+    });
+    let drawings_bad = d.get("drawings").and_then(Value::as_array).is_some_and(|arr| {
+        arr.iter().any(|item| item.get("drawing_check").is_some_and(is_drawing_check_failed))
+    });
+    exports_bad || drawings_bad
+}
+
 fn non_empty(s: &str) -> Option<&str> { let t = s.trim(); (!t.is_empty()).then_some(t) }
 
 #[cfg(test)]
@@ -407,11 +799,14 @@ mod tests {
 
         std::fs::write(task_dir.join(".scratch/last_failed.py"), "err").unwrap();
         std::fs::write(task_dir.join("models/bracket.SLDPRT"), "part").unwrap();
+        std::fs::write(task_dir.join("drawings/bracket.SLDDRW"), "drw").unwrap();
         let res = finalize_workspace(&mgr, "fin_demo", &task_dir, &spec_path, "Demo", false, Some(json!({"prefs_restored": true}))).unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(res["scratch_removed"], true);
         assert_eq!(res["active_task_cleared"], true);
         assert!(!task_dir.join(".scratch").exists() && task_dir.join("manifest.json").is_file() && mgr.resolve_task_id(None).is_err());
+        let mf: Value = serde_json::from_str(&std::fs::read_to_string(task_dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(mf["artifacts"]["drawings"], json!(["drawings/bracket.SLDDRW"]));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -423,6 +818,13 @@ mod tests {
         assert!(has_failed_step_check(true, Some(&f2)));
         let ok = json!({ "exports": [{ "format": "step", "path": "out.step", "step_check": { "passed": true, "solid_brep_count": 1 } }] });
         assert!(!has_failed_step_check(true, Some(&ok)));
+
+        let bad_drw = json!({ "drawings": [{ "id": "bracket", "drawing_check": { "passed": false, "issues": ["empty DXF"] } }] });
+        assert!(has_failed_drawing_check(Some(&bad_drw)));
+        let bad_exp_drw = json!({ "exports": [{ "format": "dxf", "drawing_check": { "passed": false } }] });
+        assert!(has_failed_drawing_check(Some(&bad_exp_drw)));
+        let ok_drw = json!({ "drawings": [{ "id": "bracket", "drawing_check": { "passed": true } }] });
+        assert!(!has_failed_drawing_check(Some(&ok_drw)));
     }
 
     #[tokio::test]

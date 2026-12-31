@@ -11,8 +11,8 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 use std::path::PathBuf;
 use tools::{
-    AppState, DoctorParams, ExportParams, FinalizeParams, InspectParams, RenderParams,
-    RunScriptParams, SessionParams, SpecInitParams, VerifyParams,
+    AppState, DoctorParams, DrawingParams, ExportParams, FinalizeParams, InspectParams,
+    RenderParams, RunScriptParams, SessionParams, SpecInitParams, VerifyParams,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -37,11 +37,40 @@ enum Commands {
     Doctor { #[arg(long)] task_id: Option<String> },
     Session { #[arg(value_parser = ["start", "status", "recycle", "shutdown"])] action: String },
     SpecInit { #[arg(value_name = "PATH")] path: Option<PathBuf>, #[arg(long = "spec", value_name = "PATH")] spec_flag: Option<PathBuf> },
-    RunScript { #[arg(long, value_parser = ["part", "assembly"])] kind: String, #[arg(long)] script_file: PathBuf, #[arg(long)] task_id: Option<String>, #[arg(long)] timeout_secs: Option<u64> },
+    RunScript { #[arg(long, value_parser = ["part", "assembly", "drawing"])] kind: String, #[arg(long)] script_file: PathBuf, #[arg(long)] task_id: Option<String>, #[arg(long)] timeout_secs: Option<u64> },
     Inspect { file: String, #[arg(long)] include_interferences: bool, #[arg(long)] task_id: Option<String> },
     Verify { #[arg(long)] task_id: Option<String> },
     Render { file: String, #[arg(long, num_args = 1.., value_delimiter = ',')] views: Option<Vec<String>>, #[arg(long)] task_id: Option<String> },
     Export { file: String, #[arg(long, num_args = 1.., value_delimiter = ',')] formats: Option<Vec<String>>, #[arg(long)] no_verify_step: bool, #[arg(long)] task_id: Option<String> },
+    /// Generate GB/ISO/ANSI 2D engineering drawings (.SLDDRW, PDF, 1:1 DXF/DWG, PNG) from 3D models
+    Drawing {
+        /// Path/filename to .SLDPRT, .SLDASM, .STEP, .STP, or 'all' for an active Spec task
+        file: String,
+        #[arg(long)]
+        task_id: Option<String>,
+        #[arg(long)]
+        out_dir: Option<String>,
+        #[arg(long)]
+        pack: bool,
+        #[arg(long, value_parser = ["gb", "iso", "ansi"])]
+        standard: Option<String>,
+        #[arg(long, value_parser = ["first_angle", "third_angle"])]
+        projection: Option<String>,
+        #[arg(long)]
+        sheet_size: Option<String>,
+        #[arg(long)]
+        scale: Option<String>,
+        #[arg(long)]
+        template: Option<String>,
+        #[arg(long, num_args = 1.., value_delimiter = ',')]
+        views: Option<Vec<String>>,
+        #[arg(long, num_args = 1.., value_delimiter = ',')]
+        formats: Option<Vec<String>>,
+        #[arg(long)]
+        no_dxf_scale_1to1: bool,
+        #[arg(long = "note", num_args = 1..)]
+        notes: Option<Vec<String>>,
+    },
     Finalize { #[arg(long)] task_id: Option<String>, #[arg(long)] shutdown: bool },
 }
 
@@ -93,6 +122,16 @@ async fn main() -> Result<()> {
                 Commands::Verify { task_id } => tools::cad_verify(&state, VerifyParams { task_id }).await,
                 Commands::Render { file, views, task_id } => tools::cad_render(&state, RenderParams { file, views, task_id }).await,
                 Commands::Export { file, formats, no_verify_step, task_id } => tools::cad_export(&state, ExportParams { file, formats, verify_step: Some(!no_verify_step), task_id }).await,
+                Commands::Drawing {
+                    file, task_id, out_dir, pack, standard, projection,
+                    sheet_size, scale, template, views, formats, no_dxf_scale_1to1, notes,
+                } => {
+                    tools::cad_drawing(&state, DrawingParams {
+                        file, task_id, out_dir, pack, standard, projection,
+                        sheet_size, scale, template, views, sections: None, details: None,
+                        formats, dxf_scale_1to1: Some(!no_dxf_scale_1to1), title_block: None, notes,
+                    }).await
+                }
                 Commands::Finalize { task_id, shutdown } => tools::cad_finalize(&state, FinalizeParams { task_id, shutdown }).await,
                 Commands::Serve(_) => unreachable!(),
             };
@@ -114,5 +153,12 @@ mod tests {
         assert!(matches!(c2.command, Some(Commands::Render { views: Some(v), .. }) if v == ["iso", "front", "top", "right"]));
         let c3 = Cli::try_parse_from(["sworks-mcp", "export", "bracket.SLDPRT", "--formats", "step,stl"]).unwrap();
         assert!(matches!(c3.command, Some(Commands::Export { formats: Some(f), .. }) if f == ["step", "stl"]));
+        let c4 = Cli::try_parse_from([
+            "sworks-mcp", "drawing", "bracket_shaft_asm.SLDASM", "--pack", "--standard", "gb",
+            "--sheet-size", "A3", "--formats", "slddrw,pdf,dxf,png", "--views", "front,top,left,iso",
+        ]).unwrap();
+        assert!(matches!(c4.command, Some(Commands::Drawing { pack: true, formats: Some(f), .. }) if f == ["slddrw", "pdf", "dxf", "png"]));
+        let c5 = Cli::try_parse_from(["sworks-mcp", "run-script", "--kind", "drawing", "--script-file", "drw.py"]).unwrap();
+        assert!(matches!(c5.command, Some(Commands::RunScript { kind, .. }) if kind == "drawing"));
     }
 }

@@ -1,7 +1,7 @@
 # SolidWorks 2021–2026 API & Runtime Calibration (`sworks-mcp`)
 
 > **Supported Versions**: SolidWorks **2021 (`29.x`) through 2026 (`34.x`)** (`RevisionNumber major = Year - 1992`), dynamically calibrated via `<solidworks_dir>\swconst.tlb`, with live end-to-end verification on SolidWorks 2023 (`31.5.0`) and official API alignment against `help.solidworks.com` for 2021–2026.  
-> **v1 Scope**: 3D core loop only (parts, assemblies, verification, renders, AP214 STEP / STL export). 2D `.SLDDRW` drawings and external STEP reverse-engineering are excluded in v1.
+> **Scope**: Full **3D + 2D engineering loop** — parametric 3D parts (`.SLDPRT`), assemblies (`.SLDASM`), geometry/interference/drawing verification (`cad_verify`), multi-view renders (`cad_render`), AP214 STEP / STL export (`StepCheck`), GB/ISO/ANSI 2D engineering drawings (`.SLDDRW`, `cad_drawing`, `DrawingBuilder`), BOM & `AutoBalloon5`, `pack=true` multi-page PDF drawing packs, `1:1` DXF/DWG & PDF export (`DrawingCheck`), and direct `.STEP/.STP` import-to-2D drawing generation. External STEP reverse-engineering into parametric 3D feature trees remains out of scope.
 
 ---
 
@@ -22,7 +22,7 @@
   - `IModelDocExtension::CreateMassProperty2` (`IMassProperty2`, `UseSystemUnits=True`), falling back to `CreateMassProperty` if needed.
   - Language-independent `ShowNamedView2("", swStandardViews_e)` (`1..7`), falling back to `GetModelViewNames()` localized matching.
   - `AddMate5` (`err == swAddMateError_NoError == 1`), with `CreateMateData` + `CreateMate` fallback.
-  - `DocumentVisible(False)` safety boundary: **SAFE** for part inspect, `AssemblyBuilder.build_fixed`, and STEP export; **UNSAFE** for `PartBuilder` sketching (`ActiveSketch` returns `None`), `InterferenceDetectionManager` (returns `None`), `render`, and `.STL` `SaveAs3` (hard-crashes with `0x800706BE` `RPC_S_CALL_FAILED`).
+  - `DocumentVisible(False)` safety boundary: **SAFE** for part inspect, `AssemblyBuilder.build_fixed`, and STEP export; **UNSAFE** for `PartBuilder` sketching (`ActiveSketch` returns `None`), `DrawingDoc` (`.SLDDRW` view outlines, `AutoBalloon5`, `inspect`, and `PDF`/`DXF`/`PNG` export), `InterferenceDetectionManager` (returns `None`), `render`, and `.STL` `SaveAs3` (hard-crashes with `0x800706BE` `RPC_S_CALL_FAILED`).
   - Assembly STL export temporarily enables `swSTLComponentsIntoOneFile` (`72`) and restores in `finally` so assemblies output a single `<stem>.stl`.
 
 ---
@@ -152,7 +152,7 @@
 
 ### 5.2 User Preferences, Directory Locks & Memory Recycling
 - **Explicit Python path**: Never rely on `PATH` or `%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe` stub (returns exit code 49/9009 in non-interactive shells). Always configure explicit Python path in `sworks.json`.
-- **User preference backup/restore**: Suppress dimension input popups (`swInputDimValOnCreate`, `.cad/sw_pref_orig.txt`) and view/sketch animations (`.cad/sw_anim_prefs_orig.json`) during automation; restore + readback-verify + **delete** all backup files on finalize/shutdown.
+- **User preference backup/restore**: Suppress dimension input popups (`swInputDimValOnCreate`, `.cad/sw_pref_orig.txt`), view/sketch animations (`.cad/sw_anim_prefs_orig.json`), STEP AP214 settings (`.cad/sw_export_prefs_orig.json`), `1:1` DXF output settings (`.cad/sw_dxf_prefs_orig.json`), and drawing print-capture PNG settings (`.cad/sw_img_prefs_orig.json`) during automation; restore + readback-verify + **delete** all backup files on finalize/shutdown.
 - **Working directory lock release (`ReleaseDir`)**: SolidWorks locks the current working directory of opened/saved files against deletion/renaming. Call `sw_app.SetCurrentWorkingDirectory(tempfile.gettempdir())` before deleting run/scratch directories or disconnecting.
 - **Memory recycle threshold**: Long sessions grow private memory until `0x800706BA` RPC crash; recycle dedicated SolidWorks proactively above configured threshold (`sw_memory_recycle_gb = 3.5` in `sworks.json`).
 
@@ -168,4 +168,38 @@ Because SolidWorks COM feature methods return `null` or no-op silently on invali
 1. **Per-feature volume check**: Boss extrudes/additive revolves must strictly increase volume (`v1 > v0 + 1e-3`); cuts/chamfers must strictly decrease volume (`v1 < v0 - 1e-3`).
 2. **Orphan sketch check**: Pre-save validation rejects any unsuppressed `ProfileFeature` sketch with zero child features.
 3. **Body count & feature error check**: Pre-save validation verifies `body_count` matches design expectation and every feature has `GetErrorCode2() == 0`.
-4. **Assembly interference + geometry readback (`cad_verify`)**: Independent readback verifies part volume, bbox spans, unordered 1-to-1 concave hole centers/axes/diameters, assembly component counts, zero floating components, and zero unintended interferences.
+4. **Assembly interference + geometry & 2D drawing readback (`cad_verify`)**: Independent readback verifies part volume, bbox spans, unordered 1-to-1 concave hole centers/axes/diameters, assembly component counts, zero floating components, zero unintended interferences, and optional `drawings[]` contracts (view count, dimension count, BOM rows, balloons, and `DrawingCheck`).
+
+---
+
+## 7. 2D Engineering Drawings, BOM/Balloons & 1:1 DXF/PDF Export (`sw_kit/drawing.py`, `export.py`, `inspect.py`)
+
+### 7.1 `DocumentVisible(True)` Mandatory for `DrawingDoc`
+- **CRITICAL**: Never call `DocumentVisible(False, swDocDRAWING)` when creating, inspecting, or exporting `.SLDDRW` documents. Under `DocumentVisible(False)`, SolidWorks fails to evaluate `IView::GetOutline()` sheet bounding boxes reliably, skips `AutoBalloon5` magnetic leader layout, and produces blank or stale `SaveBMP` / DXF / PDF projections.
+- Keep `visible=True` throughout `DrawingDoc` creation, inspection, and export, using `fast_ui` / disabled view animation preferences to suppress unnecessary viewport redraw overhead.
+
+### 7.2 Sheet Templates, `SetupSheet5` & First-Angle vs Third-Angle Projection
+- Resolve drawing templates (`gb_a4`..`gb_a0.drwdot` or `swDefaultTemplateDrawing`) and sheet formats (`lang\*\sheetformat\a4 - gb.slddrt`..`a0 - gb.slddrt`, `iso`, `ansi`, `din`) dynamically across SolidWorks 2021–2026 installations.
+- Configure paper size (`A4` `297×210` mm, `A3` `420×297` mm, `A2` `594×420` mm, `A1` `841×594` mm, `A0` `1189×841` mm), scale numerator/denominator (representing fractional GB scales such as `1:2.5` as integer ratio `(2, 5)` so COM integer/float parameters marshal exact ratios), and projection standard via `IDrawingDoc::SetupSheet5` / `ISheet::SetProperties2`:
+  - Explicitly enforce `swFirstAngleProjection` (`1`) for `"gb"` and `"iso"` standards, and `swThirdAngleProjection` (`2`) for `"ansi"` (unless explicitly overridden via `projection="first_angle"|"third_angle"`), ensuring deterministic orthographic unfolding (`CreateDrawViewFromModelView3` + `CreateUnfoldedViewAt3`) even when falling back to an English blank template.
+
+### 7.3 `IView::GetOutline()` Collision Detection & GB Scale/Sheet Auto-Reflow
+- Query `IView::GetOutline()` (`[xmin, ymin, xmax, ymax]` in meters in sheet coordinates) for every placed orthographic, isometric, section (`CreateSectionViewAt5`), and detail (`CreateDetailViewAt4`) view.
+- Validate non-overlapping clearances across all view outlines, sheet borders, the bottom-right title block, the GB BOM table, and the `"技术要求"` notes block.
+- When any outline overflows the drawable safe zone or collides with another region, automatically reflow by stepping down along the GB standard scale sequence (`5:1, 2:1, 1:1, 1:2, 1:2.5, 1:5, 1:10, 1:20, 1:50`) or upgrading the paper format (`A4 -> A3 -> A2 -> A1 -> A0`; BOM assemblies start at `>= A3`).
+
+### 7.4 `InsertModelAnnotations3` + B-Rep Fallback Dimensioning & STEP Auto-Import
+- **Native `.SLDPRT` models**: Insert centermarks and centerlines automatically, import deduplicated driving feature and hole callout annotations via `IModelDocExtension::InsertModelAnnotations3`, supplement missing X/Y/Z overall envelope dimensions, and stagger dimension text bounding boxes outward by layer to prevent label overlap.
+- **External `.STEP`/`.STP` inputs & B-Rep fallback**: Silently import `.step`/`.stp` files via `ISldWorks::GetImportFileData` + `ISldWorks::LoadFile4` (with `OpenDoc6` fallback) into native `.SLDPRT`/`.SLDASM` working files, then dimension directly from B-Rep topology (overall bounding box spans, concave cylindrical through-hole diameters/centers, and axisymmetric stepped cylinder diameters/segment lengths).
+
+### 7.5 `InsertBomTable4` + `AutoBalloon5` & BOM Component Reconciliation
+- Resolve BOM table templates (`<solidworks_dir>\lang\*\gb-bom-material.sldbomtbt` with fallback to `bom-standard.sldbomtbt`), anchor top-level BOM tables (`swBomType_TopLevelOnly`, `swBOMConfigurationAnchor_BottomRight`) directly above the title block via `IView::InsertBomTable4`, and place aligned callout balloons via `IDrawingDoc::AutoBalloon5`.
+- Reconcile `bom_part_row_count` against unique top-level unsuppressed components in the referenced `.SLDASM`, and verify non-zero projected `visible_edge_count` on orthographic views (`inspect.py` reads back sheet metadata, view outlines/edge counts, dimensions, balloons, notes, and `ITableAnnotation` BOM rows).
+
+### 7.6 `1:1` DXF & Print-Capture PNG Preference Backup/Restore (`.cad/sw_dxf_prefs_orig.json`, `.cad/sw_img_prefs_orig.json`) & `DrawingCheck`
+- **Full-Sheet Print-Capture PNG (`SaveAs3`)**: Calling `doc.SaveBMP` on a `DrawingDoc` captures the MDI viewport shifted by the left FeatureManager pane, clipping ~12% off the right side of the sheet. Always export `_drw.png` via `IModelDocExtension::SaveAs3` in **print-capture mode** (`swTiffScreenOrPrintCapture = 1`, `swTiffImageType = 1` RGB, `swTiffPrintDPI = 200`, `swTiffPrintUseSheetSize = True`, `swTiffPrintScaleToFit = True`, `swTiffPrintAllSheets = False`), backing up original image preferences to `.cad/sw_img_prefs_orig.json` and restoring/unlinking in `finally` (note: restore `swTiffPrintDPI` only when saved `orig_dpi >= 50` and before resetting `swTiffScreenOrPrintCapture = 0`; keep `SaveBMP` solely as fallback).
+- **`1:1` DXF/DWG Preference Hygiene**: Before exporting `.SLDDRW` to `.dxf` or `.dwg`, back up user DXF preferences (`swDxfOutput1To1Scale` / `swDxfOutputNoScale`, `swDxfVersion`, `swDxfMultiSheetOption`) to `.cad/sw_dxf_prefs_orig.json`, force `1:1` true-millimeter geometry output (`dxf_scale_1to1=True`), and restore + readback-verify + delete `.cad/sw_dxf_prefs_orig.json` in `finally` (as well as during `cad_finalize` and `cad_session(shutdown)`).
+- **`DrawingCheck`** verifies every exported 2D artifact before returning `ok: true`:
+  - `.pdf` (exported via `GetExportFileData(swExportPdfData)` and merged losslessly into `<asm_stem>_pack.pdf` when `pack=True`): valid `%PDF-` header and `/Type /Page` count `>= 1`.
+  - `.dxf`: valid `SECTION` structure with a non-empty `ENTITIES` section containing geometric entity primitives (`LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE`, `POLYLINE`, `SPLINE`, `ELLIPSE`, `INSERT`).
+  - `_drw.png`: full-sheet unclipped 200 DPI `SaveAs3` print-capture PNG (`SaveBMP` fallback) with valid PNG signature and dimensions.

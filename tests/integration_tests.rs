@@ -147,11 +147,49 @@ fn schema_accepts_demo_and_rejects_broken_variants() {
     let mut traversal_task_id = demo.clone();
     traversal_task_id["meta"]["task_id"] = json!("../evil_task");
 
+    let mut valid_with_drawings = demo.clone();
+    valid_with_drawings["drawings"] = json!([
+        {
+            "id": "bracket",
+            "target_id": "bracket",
+            "target_kind": "part",
+            "expected": { "min_views": 3, "min_dimensions": 2 }
+        },
+        {
+            "id": "bracket_shaft_asm",
+            "target_id": "bracket_shaft_asm",
+            "target_kind": "assembly",
+            "sheet_size": "A3",
+            "formats": ["slddrw", "pdf", "dxf", "dwg", "png"],
+            "expected": { "min_views": 4, "min_dimensions": 2, "require_bom": true, "min_balloons": 2 }
+        }
+    ]);
+    assert!(
+        validator.is_valid(&valid_with_drawings),
+        "Valid spec with drawings[] failed schema validation"
+    );
+
+    let mut bad_drw_kind = valid_with_drawings.clone();
+    bad_drw_kind["drawings"][0]["target_kind"] = json!("sketch");
+
+    let mut bad_drw_views = valid_with_drawings.clone();
+    bad_drw_views["drawings"][0]["expected"]["min_views"] = json!(0);
+
+    let mut bad_drw_fmt = valid_with_drawings.clone();
+    bad_drw_fmt["drawings"][0]["formats"] = json!(["svg"]);
+
+    let mut bad_drw_extra = valid_with_drawings.clone();
+    bad_drw_extra["drawings"][0]["unexpected"] = json!(true);
+
     let broken_cases = [
         ("missing_meta", missing_meta),
         ("wrong_units", wrong_units),
         ("missing_expected_volume_mm3", missing_volume),
         ("path_traversal_task_id", traversal_task_id),
+        ("bad_drawing_target_kind", bad_drw_kind),
+        ("bad_drawing_min_views_zero", bad_drw_views),
+        ("bad_drawing_format", bad_drw_fmt),
+        ("bad_drawing_extra_property", bad_drw_extra),
     ];
 
     for (label, invalid) in broken_cases {
@@ -224,7 +262,7 @@ fn stdio_mcp_subprocess_handshake_notifications_and_spec_gate() {
     );
     assert_eq!(list_resp["id"], 2, "Notification leaked stdout output before tools/list");
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected_name in [
         "cad_doctor",
@@ -235,6 +273,7 @@ fn stdio_mcp_subprocess_handshake_notifications_and_spec_gate() {
         "cad_verify",
         "cad_render",
         "cad_export",
+        "cad_drawing",
         "cad_finalize",
     ] {
         assert!(names.contains(&expected_name), "Missing tool {expected_name}");
@@ -372,12 +411,12 @@ fn http_mcp_subprocess_routes_and_spec_gate() {
     let init_resp: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(init_resp["result"]["serverInfo"]["name"], "sworks-mcp");
 
-    // 4. POST /mcp tools/list -> 9 tools
+    // 4. POST /mcp tools/list -> 10 tools
     let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
     let (code, body) = http_request(addr, "POST", "/mcp", Some(&list_req.to_string()));
     assert_eq!(code, 200);
     let list_resp: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 10);
 
     // 5. POST /mcp cad_run_script blocked before cad_spec_init
     let run_req = json!({
@@ -444,7 +483,178 @@ def main():
     f.add_argument("--task-dir", required=True)
     f.add_argument("--shutdown", action="store_true")
 
+    ins = sub.add_parser("inspect")
+    ins.add_argument("--config", required=True)
+    ins.add_argument("--file", required=True)
+    ins.add_argument("--include-interferences", action="store_true")
+
+    exp = sub.add_parser("export")
+    exp.add_argument("--config", required=True)
+    exp.add_argument("--file", required=True)
+    exp.add_argument("--out-dir", required=True)
+    exp.add_argument("--formats", nargs="+", required=True)
+    exp.add_argument("--verify-step", required=True)
+
+    vr = sub.add_parser("verify-readback")
+    vr.add_argument("--config", required=True)
+    vr.add_argument("--task-dir", required=True)
+    vr.add_argument("--spec", required=True)
+
+    drw = sub.add_parser("drawing")
+    drw.add_argument("--config", required=True)
+    drw.add_argument("--file", required=True)
+    drw.add_argument("--task-dir", required=True)
+    drw.add_argument("--spec", default=None)
+    drw.add_argument("--params-json", default="{}")
+
     args = p.parse_args()
+    if args.cmd == "inspect":
+        fp = Path(args.file)
+        env = {
+            "ok": True,
+            "command": "inspect",
+            "data": {
+                "kind": "drawing" if fp.suffix.lower() == ".slddrw" else "part",
+                "file": str(fp),
+                "view_count": 4,
+                "dimension_count": 5,
+                "bom_part_row_count": 2,
+            },
+            "error": None,
+            "warnings": [],
+        }
+        print(json.dumps(env, ensure_ascii=True))
+        return 0
+    if args.cmd == "export":
+        fp = Path(args.file)
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        passed = "fail_check" not in fp.stem.lower()
+        exports = []
+        for fmt in args.formats:
+            out_p = out_dir / f"{fp.stem}.{fmt}"
+            out_p.write_text(f"stub {fmt}", encoding="utf-8")
+            entry = {"format": fmt, "path": str(out_p)}
+            if fp.suffix.lower() == ".slddrw":
+                entry["drawing_check"] = {"passed": passed, "issues": [] if passed else ["empty DXF ENTITIES"]}
+            elif fmt == "step":
+                entry["step_check"] = {"passed": passed, "solid_brep_count": 1 if passed else 0}
+            exports.append(entry)
+        env = {
+            "ok": True,
+            "command": "export",
+            "data": {"file": str(fp), "out_dir": str(out_dir), "exports": exports},
+            "error": None,
+            "warnings": [],
+        }
+        print(json.dumps(env, ensure_ascii=True))
+        return 0
+    if args.cmd == "verify-readback":
+        task_dir = Path(args.task_dir)
+        spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        parts_out = {}
+        for part in spec.get("parts", []):
+            pid = part["id"]
+            exp_p = part["expected"]
+            parts_out[pid] = {
+                "file": str(task_dir / "models" / f"{pid}.SLDPRT"),
+                "exists": True,
+                "inspect": {
+                    "ok": True,
+                    "body_count": exp_p["body_count"],
+                    "volume_mm3": exp_p["volume_mm3"]["target"],
+                    "span_mm": [exp_p["bbox_mm"]["x"], exp_p["bbox_mm"]["y"], exp_p["bbox_mm"]["z"]],
+                    "holes": exp_p.get("holes", []),
+                },
+                "error": None,
+            }
+        asms_out = {}
+        for asm in spec.get("assemblies", []):
+            aid = asm["id"]
+            exp_a = asm["expected"]
+            asms_out[aid] = {
+                "file": str(task_dir / "models" / f"{aid}.SLDASM"),
+                "exists": True,
+                "interference_images": [],
+                "inspect": {
+                    "ok": True,
+                    "component_count": exp_a["component_count"],
+                    "floating_components": [],
+                    "span_mm": [exp_a["bbox_mm"]["x"], exp_a["bbox_mm"]["y"], exp_a["bbox_mm"]["z"]],
+                    "interferences": [],
+                },
+                "error": None,
+            }
+        drws_out = {}
+        for d in spec.get("drawings", []):
+            did = d["id"]
+            dp = task_dir / "drawings" / f"{did}.SLDDRW"
+            if not dp.is_file():
+                drws_out[did] = {"file": str(dp), "exists": False, "inspect": None, "error": f"missing drawing: {dp}"}
+            else:
+                drws_out[did] = {
+                    "file": str(dp),
+                    "exists": True,
+                    "inspect": {
+                        "ok": True,
+                        "view_count": 4,
+                        "dimension_count": 6,
+                        "balloon_count": 2,
+                        "bom_tables": [{"row_count": 3}],
+                        "bom_part_row_count": 2,
+                    },
+                    "drawing_check": {"passed": True, "issues": []},
+                    "error": None,
+                }
+        env = {
+            "ok": True,
+            "command": "verify-readback",
+            "data": {"task_id": spec["meta"]["task_id"], "parts": parts_out, "assemblies": asms_out, "drawings": drws_out},
+            "error": None,
+            "warnings": [],
+        }
+        print(json.dumps(env, ensure_ascii=True))
+        return 0
+    if args.cmd == "drawing":
+        task_dir = Path(args.task_dir)
+        opts = json.loads(args.params_json or "{}")
+        stem = "all" if args.file.lower() == "all" else Path(args.file).stem
+        passed = "fail_check" not in stem.lower()
+        slddrw = task_dir / "drawings" / f"{stem}.SLDDRW"
+        slddrw.parent.mkdir(parents=True, exist_ok=True)
+        slddrw.write_text("stub slddrw", encoding="utf-8")
+        pdf = task_dir / "exports" / f"{stem}.pdf"
+        pdf.parent.mkdir(parents=True, exist_ok=True)
+        pdf.write_text("%PDF-1.4 stub", encoding="utf-8")
+        env = {
+            "ok": True,
+            "command": "drawing",
+            "data": {
+                "mode": "spec" if args.spec else "standalone",
+                "source_file": args.file,
+                "task_dir": str(task_dir),
+                "spec": args.spec,
+                "opts": opts,
+                "pack": bool(opts.get("pack", False)),
+                "pack_pdf": None,
+                "drawings": [
+                    {
+                        "id": stem,
+                        "slddrw_path": str(slddrw),
+                        "sheet_size": opts.get("sheet_size", "auto"),
+                        "standard": opts.get("standard", "gb"),
+                        "view_count": 4,
+                        "dimension_count": 5,
+                        "exports": {"pdf": str(pdf)},
+                        "drawing_check": {"passed": passed, "issues": [] if passed else ["empty DXF ENTITIES"]},
+                    }
+                ],
+            },
+            "error": None,
+            "warnings": [],
+        }
+        print(json.dumps(env, ensure_ascii=True))
+        return 0
     if args.cmd == "doctor":
         env = {
             "ok": True,
@@ -1366,4 +1576,234 @@ fn warm_worker_reuses_pid_and_recovers_from_crash_and_timeout() {
     let pid5 = p5["data"]["worker_pid"].as_u64().unwrap() as u32;
     assert_ne!(pid5, pid3);
     assert!(!ws.root.join("runs/worker_task/.scratch/last_failed.py").exists());
+}
+
+#[test]
+fn cad_drawing_standalone_spec_free_and_gbk_max_path() {
+    let ws = TempWorkspace::new_with_stub_runner("sw_cad_it_drw_free", "runs");
+
+    // 1. file="all" without an active Spec task is blocked by Spec-First gate
+    let all_out = Command::new(bin_path())
+        .args(["drawing", "all"])
+        .env("SW_CAD_ROOT", &ws.root)
+        .output()
+        .unwrap();
+    assert!(!all_out.status.success());
+    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
+    assert_eq!(all_json["error_code"], "SPEC_GATE_BLOCKED");
+
+    // 2. Standalone Spec-free cad_drawing on an external .STEP file succeeds without cad_spec_init
+    let ext_step = ws.root.join("ext_part.STEP");
+    std::fs::write(&ext_step, "ISO-10303-21;").unwrap();
+    let drw_out = Command::new(bin_path())
+        .args([
+            "drawing",
+            "ext_part.STEP",
+            "--sheet-size",
+            "a3",
+            "--standard",
+            "gb",
+            "--views",
+            "front,top,left,iso",
+        ])
+        .env("SW_CAD_ROOT", &ws.root)
+        .output()
+        .unwrap();
+    assert!(
+        drw_out.status.success(),
+        "Standalone drawing CLI failed: {}",
+        String::from_utf8_lossy(&drw_out.stdout)
+    );
+    let drw_json: Value = serde_json::from_slice(&drw_out.stdout).unwrap();
+    assert_eq!(drw_json["ok"], true);
+    assert!(drw_json["task_id"].is_null());
+    assert_eq!(drw_json["data"]["mode"], "standalone");
+    assert!(drw_json["data"]["spec"].is_null());
+    assert_eq!(drw_json["data"]["opts"]["sheet_size"], "A3");
+    assert!(ws.root.join("runs/ext_part_drw/drawings/ext_part.SLDDRW").is_file());
+    assert!(ws.root.join("runs/ext_part_drw/models").is_dir());
+
+    // 3. Non-ASCII external STEP stem sanitizes task directory to ext_model_drw
+    let cjk_step = ws.root.join("法兰支架.STEP");
+    std::fs::write(&cjk_step, "ISO-10303-21;").unwrap();
+    let cjk_out = Command::new(bin_path())
+        .args(["drawing", "法兰支架.STEP"])
+        .env("SW_CAD_ROOT", &ws.root)
+        .output()
+        .unwrap();
+    assert!(cjk_out.status.success(), "{}", String::from_utf8_lossy(&cjk_out.stdout));
+    let cjk_json: Value = serde_json::from_slice(&cjk_out.stdout).unwrap();
+    assert!(cjk_json["task_dir"].as_str().unwrap().ends_with("ext_model_drw"));
+    assert!(ws.root.join("runs/ext_model_drw/drawings").is_dir());
+
+    // 4. DrawingCheck failure propagates DRAWING_CHECK_FAILED
+    std::fs::write(ws.root.join("fail_check.STEP"), "ISO-10303-21;").unwrap();
+    let fail_out = Command::new(bin_path())
+        .args(["drawing", "fail_check.STEP", "--out-dir", "runs/fail_drw_out"])
+        .env("SW_CAD_ROOT", &ws.root)
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    let fail_json: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_json["code"], "DRAWING_CHECK_FAILED");
+
+    // 5. GBK MAX_PATH check rejects >= 260 ANSI-byte predicted .SLDDRW path in standalone mode
+    let long_out = format!("runs/{}", "long_目录_".repeat(32));
+    let maxp_out = Command::new(bin_path())
+        .args(["drawing", "ext_part.STEP", "--out-dir", &long_out])
+        .env("SW_CAD_ROOT", &ws.root)
+        .output()
+        .unwrap();
+    assert!(!maxp_out.status.success());
+    let maxp_json: Value = serde_json::from_slice(&maxp_out.stdout).unwrap();
+    assert_eq!(maxp_json["code"], "MAX_PATH_EXCEEDED");
+}
+
+#[test]
+fn cad_drawing_spec_linked_verify_export_and_invalid_params() {
+    let ws = TempWorkspace::new_with_stub_runner("sw_cad_it_drw_spec", "runs");
+    let addr = free_loopback_port();
+    let addr_str = addr.to_string();
+
+    let child = Command::new(bin_path())
+        .args(["--http", &addr_str])
+        .env("SW_CAD_ROOT", &ws.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sworks-mcp --http");
+    let _guard = ChildGuard(child);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+            if http_request(addr, "GET", "/health", None).0 == 200 {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let call = |id: u64, tool: &str, args: Value| -> (bool, Value) {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": args }
+        });
+        let (st, body) = http_request(addr, "POST", "/mcp", Some(&req.to_string()));
+        assert_eq!(st, 200);
+        let j: Value = serde_json::from_str(&body).unwrap();
+        let err = j["result"]["isError"].as_bool().unwrap();
+        let payload: Value =
+            serde_json::from_str(j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        (err, payload)
+    };
+
+    // 1. Traversal & invalid parameter rejection on cad_drawing
+    for (bad_args, expected_code) in [
+        (json!({"file": "../evil.STEP"}), "INVALID_PATH"),
+        (json!({"file": "C:rel.STEP"}), "INVALID_PATH"),
+        (json!({"file": ""}), "INVALID_PATH"),
+        (json!({"file": "a.STEP", "out_dir": "../escape"}), "INVALID_PATH"),
+        (json!({"file": "a.STEP", "template": "../escape.drwdot"}), "INVALID_PATH"),
+        (json!({"file": "readme.txt"}), "INVALID_PARAMS"),
+        (json!({"file": "a.STEP", "standard": "din"}), "INVALID_PARAMS"),
+        (json!({"file": "a.STEP", "projection": "oblique"}), "INVALID_PARAMS"),
+        (json!({"file": "a.STEP", "sheet_size": "B4"}), "INVALID_PARAMS"),
+        (json!({"file": "a.STEP", "views": ["diagonal"]}), "INVALID_PARAMS"),
+        (json!({"file": "a.STEP", "formats": ["svg"]}), "INVALID_PARAMS"),
+    ] {
+        let (err, payload) = call(100, "cad_drawing", bad_args.clone());
+        assert!(err, "Expected error for {bad_args}: {payload}");
+        assert_eq!(payload["code"], expected_code, "args={bad_args}, payload={payload}");
+    }
+
+    // 2. Spec with dangling drawing.target_id is rejected by cad_spec_init
+    let mut bad_spec = minimal_demo_spec("drw_bad_spec", "bracket");
+    bad_spec["drawings"] = json!([{
+        "id": "ghost_drw",
+        "target_id": "nonexistent_part",
+        "target_kind": "part",
+        "expected": { "min_views": 3 }
+    }]);
+    let (err, bad_p) = call(1, "cad_spec_init", json!({"spec": bad_spec}));
+    assert!(err && bad_p["error_code"] == "SPEC_GATE_BLOCKED");
+
+    // 3. Valid spec with drawings[] initializes runs/drw_task/drawings/
+    let mut spec = minimal_demo_spec("drw_task", "bracket");
+    spec["drawings"] = json!([{
+        "id": "bracket",
+        "target_id": "bracket",
+        "target_kind": "part",
+        "sheet_size": "A4",
+        "expected": { "min_views": 3, "min_dimensions": 2 }
+    }]);
+    let (err, init_p) = call(2, "cad_spec_init", json!({"spec": spec}));
+    assert!(!err && init_p["ok"] == true, "{init_p}");
+    assert_eq!(init_p["drawing_ids"], json!(["bracket"]));
+    let task_dir = ws.root.join("runs/drw_task");
+    assert!(task_dir.join("drawings").is_dir());
+
+    // Create dummy bracket.SLDPRT in models/
+    std::fs::write(task_dir.join("models/bracket.SLDPRT"), "part").unwrap();
+
+    // 4. cad_run_script(kind="drawing") passes SWORKS_DRAWINGS_DIR & SW_CAD_DRAWINGS_DIR
+    let env_check_py = ws.root.join("drw_env_out.txt");
+    let script = format!(
+        "import os\nassert os.environ['SWORKS_KIND'] == 'drawing'\nassert os.environ['SWORKS_DRAWINGS_DIR'].endswith('drawings')\nassert os.environ['SW_CAD_DRAWINGS_DIR'].endswith('drawings')\nopen(r'{}', 'w').write('ok')\n",
+        env_check_py.display()
+    );
+    let (err, rs_p) = call(3, "cad_run_script", json!({"kind": "drawing", "script": script}));
+    assert!(!err && rs_p["ok"] == true, "{rs_p}");
+    assert_eq!(std::fs::read_to_string(&env_check_py).unwrap(), "ok");
+
+    // 5. Before cad_drawing generates bracket.SLDDRW, cad_verify fails on missing drawing
+    let (err, ver_before) = call(4, "cad_verify", json!({}));
+    assert!(!err && ver_before["passed"] == false, "{ver_before}");
+    assert_eq!(ver_before["report"]["drawing_results"][0]["passed"], false);
+
+    // 6. Spec-linked cad_drawing automatically links active task & passes views="auto"
+    let (err, drw_p) = call(5, "cad_drawing", json!({"file": "bracket.SLDPRT", "views": "auto"}));
+    assert!(!err && drw_p["ok"] == true, "{drw_p}");
+    assert_eq!(drw_p["task_id"], "drw_task");
+    assert_eq!(drw_p["data"]["mode"], "spec");
+    assert_eq!(drw_p["data"]["opts"]["views"], json!(["auto"]));
+    assert!(task_dir.join("drawings/bracket.SLDDRW").is_file());
+
+    // 7. cad_verify now passes including drawing_results & ## Drawings markdown section
+    let (err, ver_after) = call(6, "cad_verify", json!({}));
+    assert!(!err && ver_after["passed"] == true, "{ver_after}");
+    assert_eq!(ver_after["report"]["drawing_results"][0]["passed"], true);
+    let report_md = std::fs::read_to_string(task_dir.join("checks/report.md")).unwrap();
+    assert!(report_md.contains("## Drawings"));
+
+    // 8. cad_inspect and cad_export resolve bare "bracket.SLDDRW" inside runs/drw_task/drawings/
+    let (err, insp_p) = call(7, "cad_inspect", json!({"file": "bracket.SLDDRW"}));
+    assert!(!err && insp_p["data"]["kind"] == "drawing", "{insp_p}");
+
+    let (err, exp_p) = call(8, "cad_export", json!({"file": "bracket.SLDDRW", "formats": ["pdf", "dxf", "dwg"]}));
+    assert!(!err && exp_p["ok"] == true, "{exp_p}");
+    assert_eq!(exp_p["data"]["exports"].as_array().unwrap().len(), 3);
+
+    // Invalid format on .SLDDRW (e.g. "step") is rejected with INVALID_PARAMS
+    let (err, bad_exp) = call(9, "cad_export", json!({"file": "bracket.SLDDRW", "formats": ["step"]}));
+    assert!(err && bad_exp["code"] == "INVALID_PARAMS", "{bad_exp}");
+
+    // 9. cad_finalize records drawings in manifest.json and clears active task
+    let (err, fin_p) = call(10, "cad_finalize", json!({}));
+    assert!(!err && fin_p["ok"] == true, "{fin_p}");
+    let mf: Value = serde_json::from_str(&std::fs::read_to_string(task_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(mf["artifacts"]["drawings"], json!(["drawings/bracket.SLDDRW"]));
+
+    // 10. Standalone cad_export on .SLDDRW works even with NO active Spec task, and catches DRAWING_CHECK_FAILED
+    let (err, stand_exp) = call(11, "cad_export", json!({"file": "runs/drw_task/drawings/bracket.SLDDRW"}));
+    assert!(!err && stand_exp["ok"] == true, "{stand_exp}");
+    assert_eq!(stand_exp["data"]["exports"].as_array().unwrap().len(), 2);
+
+    std::fs::write(task_dir.join("drawings/fail_check.SLDDRW"), "bad").unwrap();
+    let (err, fail_exp) = call(12, "cad_export", json!({"file": "runs/drw_task/drawings/fail_check.SLDDRW"}));
+    assert!(err && fail_exp["code"] == "DRAWING_CHECK_FAILED", "{fail_exp}");
 }

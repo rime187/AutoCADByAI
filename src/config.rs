@@ -294,15 +294,58 @@ pub fn check_model_paths(paths: &[PathBuf]) -> Result<PathCheckReport> {
     Ok(PathCheckReport { acp, max_bytes, status, checked_paths })
 }
 
-pub fn check_spec_model_paths(repo_root: &Path, config: &AppConfig, task_id: &str, part_ids: &[String], assembly_ids: &[String]) -> Result<PathCheckReport> {
-    let dir = runs_root(repo_root, config).join(task_id).join("models");
-    let paths: Vec<PathBuf> = part_ids.iter().map(|id| dir.join(format!("{id}.SLDPRT")))
-        .chain(assembly_ids.iter().map(|id| dir.join(format!("{id}.SLDASM")))).collect();
+pub fn check_spec_model_paths(
+    repo_root: &Path,
+    config: &AppConfig,
+    task_id: &str,
+    part_ids: &[String],
+    assembly_ids: &[String],
+    drawing_ids: &[String],
+) -> Result<PathCheckReport> {
+    let tdir = runs_root(repo_root, config).join(task_id);
+    let models_dir = tdir.join("models");
+    let drawings_dir = tdir.join("drawings");
+    let paths: Vec<PathBuf> = part_ids.iter().map(|id| models_dir.join(format!("{id}.SLDPRT")))
+        .chain(assembly_ids.iter().map(|id| models_dir.join(format!("{id}.SLDASM"))))
+        .chain(drawing_ids.iter().map(|id| drawings_dir.join(format!("{id}.SLDDRW"))))
+        .collect();
     check_model_paths(&paths)
 }
 
 pub fn check_baseline_doctor_path(repo_root: &Path, config: &AppConfig) -> Result<PathCheckReport> {
-    check_model_paths(&[runs_root(repo_root, config).join("bracket_shaft_demo").join("models").join("bracket_shaft_asm.SLDASM")])
+    let tdir = runs_root(repo_root, config).join("bracket_shaft_demo");
+    check_model_paths(&[
+        tdir.join("models").join("bracket_shaft_asm.SLDASM"),
+        tdir.join("drawings").join("bracket_shaft_asm.SLDDRW"),
+    ])
+}
+
+pub fn sanitize_stem_base(stem: &str) -> String {
+    let mut s = String::with_capacity(stem.len().min(44));
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            s.push(ch);
+        } else if !s.ends_with('_') {
+            s.push('_');
+        }
+    }
+    let trimmed = s
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_end_matches(['_', '-']);
+    let alnum_count = trimmed.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+    if trimmed.is_empty() || (!stem.is_ascii() && alnum_count < 2) {
+        return "ext_model".into();
+    }
+    let capped = if trimmed.len() > 44 {
+        trimmed[..44].trim_end_matches(['_', '-'])
+    } else {
+        trimmed
+    };
+    if capped.is_empty() { "ext_model".into() } else { capped.to_string() }
+}
+
+pub fn sanitize_task_stem(stem: &str) -> String {
+    format!("{}_drw", sanitize_stem_base(stem))
 }
 
 pub fn validate_safe_id(id: &str, label: &str) -> Result<()> {
@@ -334,13 +377,20 @@ pub fn validate_path_no_traversal(file: &str) -> Result<()> {
 
 pub fn resolve_model_file(repo_root: &Path, config: &AppConfig, task_id: Option<&str>, file: &str) -> Result<PathBuf> {
     validate_path_no_traversal(file)?;
-    let p = Path::new(file.trim());
+    let trimmed = file.trim();
+    let p = Path::new(trimmed);
     if p.is_absolute() { return Ok(p.to_path_buf()); }
     if let Some(tid) = task_id {
         validate_safe_id(tid, "task_id")?;
         let tdir = runs_root(repo_root, config).join(tid);
-        let cands = [tdir.join("models").join(p), tdir.join(p), repo_root.join(p)];
-        return Ok(cands.iter().find(|c| c.exists()).cloned().unwrap_or_else(|| cands[0].clone()));
+        let cands = [
+            tdir.join("models").join(p),
+            tdir.join("drawings").join(p),
+            tdir.join(p),
+            repo_root.join(p),
+        ];
+        let default_idx = usize::from(trimmed.to_ascii_lowercase().ends_with(".slddrw"));
+        return Ok(cands.iter().find(|c| c.exists()).cloned().unwrap_or_else(|| cands[default_idx].clone()));
     }
     let repo_cand = repo_root.join(p);
     if repo_cand.exists() { return Ok(repo_cand); }
@@ -401,20 +451,37 @@ mod tests {
     }
 
     #[test]
-    fn relative_file_resolution_order() {
+    fn relative_file_resolution_order_and_sanitize_task_stem() {
         let tmp = std::env::temp_dir().join(format!("sworks_cfg_{}", uuid::Uuid::new_v4()));
-        let (task_dir, models_dir) = (tmp.join("runs/demo_task"), tmp.join("runs/demo_task/models"));
+        let (task_dir, models_dir, drawings_dir) = (
+            tmp.join("runs/demo_task"),
+            tmp.join("runs/demo_task/models"),
+            tmp.join("runs/demo_task/drawings"),
+        );
         std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::create_dir_all(&drawings_dir).unwrap();
         std::fs::create_dir_all(task_dir.join("exports")).unwrap();
         std::fs::write(models_dir.join("partA.SLDPRT"), b"a").unwrap();
+        std::fs::write(drawings_dir.join("partA.SLDDRW"), b"d").unwrap();
         std::fs::write(task_dir.join("exports/extra.txt"), b"b").unwrap();
         std::fs::write(tmp.join("root_file.SLDPRT"), b"c").unwrap();
 
         let cfg = AppConfig::default();
         assert_eq!(resolve_model_file(&tmp, &cfg, Some("demo_task"), "partA.SLDPRT").unwrap(), models_dir.join("partA.SLDPRT"));
+        assert_eq!(resolve_model_file(&tmp, &cfg, Some("demo_task"), "partA.SLDDRW").unwrap(), drawings_dir.join("partA.SLDDRW"));
+        assert_eq!(resolve_model_file(&tmp, &cfg, Some("demo_task"), "missing.SLDDRW").unwrap(), drawings_dir.join("missing.SLDDRW"));
         assert_eq!(resolve_model_file(&tmp, &cfg, Some("demo_task"), "exports/extra.txt").unwrap(), task_dir.join("exports/extra.txt"));
         assert_eq!(resolve_model_file(&tmp, &cfg, Some("demo_task"), "root_file.SLDPRT").unwrap(), tmp.join("root_file.SLDPRT"));
         assert!(resolve_model_file(&tmp, &cfg, Some("demo_task"), "../evil.SLDPRT").is_err());
+
+        assert_eq!(sanitize_task_stem("bracket"), "bracket_drw");
+        assert_eq!(sanitize_task_stem("Part V1.2 (Rev-A)"), "Part_V1_2_Rev-A_drw");
+        assert_eq!(sanitize_task_stem("法兰盘支架"), "ext_model_drw");
+        assert_eq!(sanitize_task_stem("---"), "ext_model_drw");
+        let long_stem = sanitize_task_stem(&"a".repeat(80));
+        assert_eq!(long_stem.len(), 48);
+        assert!(long_stem.ends_with("_drw"));
+        assert!(validate_safe_id(&long_stem, "task_id").is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

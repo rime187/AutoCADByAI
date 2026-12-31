@@ -1,4 +1,4 @@
-use crate::spec::{atomic_write_string, BboxExpected, HoleExpected, SpecAssembly, SpecDoc, SpecPart};
+use crate::spec::{atomic_write_string, BboxExpected, HoleExpected, SpecAssembly, SpecDoc, SpecDrawing, SpecPart};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -27,9 +27,17 @@ pub struct AssemblyVerifyResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrawingVerifyResult {
+    pub id: String, pub file: Option<String>, pub passed: bool, pub checks: Vec<CheckItem>,
+    #[serde(default)] pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyReport {
     pub task_id: String, pub passed: bool, pub part_results: Vec<PartVerifyResult>,
-    pub assembly_results: Vec<AssemblyVerifyResult>, pub interference_images: Vec<String>,
+    pub assembly_results: Vec<AssemblyVerifyResult>,
+    #[serde(default)] pub drawing_results: Vec<DrawingVerifyResult>,
+    pub interference_images: Vec<String>,
     pub report_json_path: String, pub report_md_path: String,
 }
 
@@ -44,18 +52,34 @@ fn count_check(name: &str, actual: Option<u64>, expected: usize) -> CheckItem {
     item(name, actual == Some(exp), exp.to_string(), actual.map_or_else(|| "missing".into(), |v| v.to_string()), None)
 }
 
+fn min_count_check(name: &str, actual: Option<u64>, min_expected: usize) -> CheckItem {
+    let exp = min_expected as u64;
+    item(name, actual.is_some_and(|v| v >= exp), format!(">= {exp}"), actual.map_or_else(|| "missing".into(), |v| v.to_string()), None)
+}
+
+fn find_entry<'a>(section: Option<&'a Value>, id: &str) -> Option<&'a Value> {
+    let sec = section?;
+    if let Some(obj) = sec.as_object() {
+        return obj.get(id);
+    }
+    sec.as_array()?.iter().find(|v| v.get("id").and_then(Value::as_str) == Some(id))
+}
+
 pub fn evaluate_and_write_report(spec: &SpecDoc, readback: &Value, task_dir: &Path) -> anyhow::Result<VerifyReport> {
-    let (pmap, amap) = (readback.get("parts").and_then(Value::as_object), readback.get("assemblies").and_then(Value::as_object));
-    let part_results: Vec<_> = spec.parts.iter().map(|p| evaluate_part(p, pmap.and_then(|m| m.get(&p.id)))).collect();
-    let assembly_results: Vec<_> = spec.assemblies.iter().map(|a| evaluate_assembly(a, amap.and_then(|m| m.get(&a.id)))).collect();
+    let (psec, asec, dsec) = (readback.get("parts"), readback.get("assemblies"), readback.get("drawings"));
+    let part_results: Vec<_> = spec.parts.iter().map(|p| evaluate_part(p, find_entry(psec, &p.id))).collect();
+    let assembly_results: Vec<_> = spec.assemblies.iter().map(|a| evaluate_assembly(a, find_entry(asec, &a.id))).collect();
+    let drawing_results: Vec<_> = spec.drawings.iter().map(|d| evaluate_drawing(d, find_entry(dsec, &d.id))).collect();
     let interference_images: Vec<_> = assembly_results.iter().flat_map(|a| a.interference_images.iter().cloned()).collect();
-    let passed = part_results.iter().all(|p| p.passed) && assembly_results.iter().all(|a| a.passed);
+    let passed = part_results.iter().all(|p| p.passed)
+        && assembly_results.iter().all(|a| a.passed)
+        && drawing_results.iter().all(|d| d.passed);
 
     let checks_dir = task_dir.join("checks");
     std::fs::create_dir_all(&checks_dir)?;
     let (json_p, md_p) = (checks_dir.join("report.json"), checks_dir.join("report.md"));
     let report = VerifyReport {
-        task_id: spec.meta.task_id.clone(), passed, part_results, assembly_results, interference_images,
+        task_id: spec.meta.task_id.clone(), passed, part_results, assembly_results, drawing_results, interference_images,
         report_json_path: json_p.display().to_string(), report_md_path: md_p.display().to_string(),
     };
     atomic_write_string(&json_p, &serde_json::to_string_pretty(&report)?)?;
@@ -141,6 +165,92 @@ fn evaluate_assembly(a: &SpecAssembly, entry: Option<&Value>) -> AssemblyVerifyR
     AssemblyVerifyResult { id: a.id.clone(), file, passed, checks, interference_images, errors }
 }
 
+fn evaluate_drawing(d: &SpecDrawing, entry: Option<&Value>) -> DrawingVerifyResult {
+    let (mut checks, mut errors) = (Vec::new(), Vec::new());
+    let (file, insp) = unwrap_inspect("drawing", &d.id, entry, &mut checks, &mut errors);
+    let Some(inspect) = insp else { return DrawingVerifyResult { id: d.id.clone(), file, passed: false, checks, errors }; };
+
+    let view_count = inspect.get("view_count").and_then(Value::as_u64)
+        .or_else(|| inspect.get("views").and_then(Value::as_array).map(|v| v.len() as u64));
+    checks.push(min_count_check("view_count", view_count, d.expected.min_views));
+    checks.push(min_count_check("dimension_count", inspect.get("dimension_count").and_then(Value::as_u64), d.expected.min_dimensions));
+
+    if d.expected.require_bom {
+        let tables = inspect.get("bom_tables").and_then(Value::as_array);
+        let rows = inspect.get("bom_part_row_count").and_then(Value::as_u64)
+            .or_else(|| inspect.get("bom_row_count").and_then(Value::as_u64));
+        let bom_ok = tables.is_some_and(|t| !t.is_empty()) && rows.is_some_and(|r| r >= 1);
+        let actual = format!("tables={}, part_rows={}", tables.map_or(0, Vec::len), rows.map_or_else(|| "missing".into(), |r| r.to_string()));
+        checks.push(item("bom", bom_ok, "tables >= 1, part_rows >= 1".into(), actual, None));
+    }
+
+    let balloons = inspect.get("balloon_count").and_then(Value::as_u64)
+        .or_else(|| (d.expected.min_balloons == 0).then_some(0));
+    checks.push(min_count_check("balloon_count", balloons, d.expected.min_balloons));
+
+    if let Some(ev) = entry {
+        if let Some(chk) = evaluate_drawing_export_checks(ev, &d.formats) {
+            checks.push(chk);
+        }
+    }
+
+    let passed = errors.is_empty() && checks.iter().all(|c| c.passed);
+    DrawingVerifyResult { id: d.id.clone(), file, passed, checks, errors }
+}
+
+fn check_val_passed(v: &Value, label: &str, notes: &mut Vec<String>) -> bool {
+    if let Some(b) = v.as_bool() {
+        if !b { notes.push(format!("{label}: failed")); }
+        return b;
+    }
+    let ok = v.get("passed").or_else(|| v.get("ok")).and_then(Value::as_bool) == Some(true);
+    if !ok {
+        if let Some(iss) = v.get("issues").and_then(Value::as_array) {
+            for s in iss.iter().filter_map(Value::as_str) { notes.push(format!("{label}: {s}")); }
+        } else {
+            notes.push(format!("{label}: passed != true"));
+        }
+    }
+    ok
+}
+
+fn evaluate_drawing_export_checks(ev: &Value, expected_formats: &[String]) -> Option<CheckItem> {
+    let dc = ev.get("drawing_check");
+    let fc = ev.get("format_checks");
+    if dc.is_none() && fc.is_none() { return None; }
+    let mut all_ok = true;
+    let mut notes = Vec::new();
+    if let Some(d) = dc {
+        if !check_val_passed(d, "drawing_check", &mut notes) { all_ok = false; }
+    }
+    if let Some(f) = fc {
+        if let Some(obj) = f.as_object() {
+            if obj.contains_key("passed") || obj.contains_key("ok") {
+                if !check_val_passed(f, "format_checks", &mut notes) { all_ok = false; }
+            } else {
+                for (fmt, sub) in obj {
+                    if !check_val_passed(sub, fmt, &mut notes) { all_ok = false; }
+                }
+            }
+        } else if let Some(arr) = f.as_array() {
+            for (idx, sub) in arr.iter().enumerate() {
+                let lbl = sub.get("format").and_then(Value::as_str).unwrap_or("export");
+                let target = sub.get("drawing_check").unwrap_or(sub);
+                if !check_val_passed(target, &format!("{lbl}#{idx}"), &mut notes) { all_ok = false; }
+            }
+        } else if !check_val_passed(f, "format_checks", &mut notes) {
+            all_ok = false;
+        }
+    }
+    Some(item(
+        "exports_ok",
+        all_ok,
+        format!("passed ({})", expected_formats.join(", ")),
+        if all_ok { "passed".into() } else { "failed".into() },
+        (!notes.is_empty()).then(|| notes.join("; ")),
+    ))
+}
+
 fn extract_span_mm(inspect: &Value) -> Option<[f64; 3]> {
     if let Some(a) = inspect.get("span_mm").and_then(Value::as_array).filter(|a| a.len() == 3) {
         let v = [a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?];
@@ -211,6 +321,10 @@ fn render_report_markdown(report: &VerifyReport) -> String {
         out.push_str("## Assemblies\n\n");
         for a in &report.assembly_results { write_entity_md(&mut out, &a.id, a.passed, a.file.as_deref(), &a.errors, &a.checks, &a.interference_images); }
     }
+    if !report.drawing_results.is_empty() {
+        out.push_str("## Drawings\n\n");
+        for d in &report.drawing_results { write_entity_md(&mut out, &d.id, d.passed, d.file.as_deref(), &d.errors, &d.checks, &[]); }
+    }
     out
 }
 
@@ -268,6 +382,37 @@ mod tests {
         rb["assemblies"]["bracket_shaft_asm"]["interference_images"] = json!(["images/interferences/shot_01.png"]);
         let rep = evaluate_and_write_report(&spec, &rb, &tmp).unwrap();
         assert!(!rep.passed && rep.interference_images == vec!["images/interferences/shot_01.png"]);
+
+        let mut drw_spec_val = test_fixtures::valid_spec("verify_drw_demo");
+        drw_spec_val["drawings"] = json!([{
+            "id": "bracket_shaft_asm",
+            "target_id": "bracket_shaft_asm",
+            "target_kind": "assembly",
+            "expected": { "min_views": 3, "min_dimensions": 2, "require_bom": true, "min_balloons": 2 }
+        }]);
+        let drw_spec: SpecDoc = serde_json::from_value(drw_spec_val).unwrap();
+        let mut drw_rb = passing_readback();
+        drw_rb["drawings"] = json!({
+            "bracket_shaft_asm": {
+                "file": "bracket_shaft_asm.SLDDRW",
+                "exists": true,
+                "inspect": {
+                    "ok": true, "view_count": 4, "dimension_count": 3, "balloon_count": 2,
+                    "bom_tables": [{"row_count": 3}], "bom_part_row_count": 2
+                },
+                "drawing_check": { "passed": true, "issues": [] }
+            }
+        });
+        let ok_drw_rep = evaluate_and_write_report(&drw_spec, &drw_rb, &tmp).unwrap();
+        assert!(ok_drw_rep.passed && ok_drw_rep.drawing_results.len() == 1 && ok_drw_rep.drawing_results[0].passed);
+        assert!(std::fs::read_to_string(tmp.join("checks/report.md")).unwrap().contains("## Drawings"));
+
+        drw_rb["drawings"]["bracket_shaft_asm"]["drawing_check"]["passed"] = json!(false);
+        assert!(!evaluate_and_write_report(&drw_spec, &drw_rb, &tmp).unwrap().passed);
+
+        drw_rb["drawings"]["bracket_shaft_asm"]["drawing_check"]["passed"] = json!(true);
+        drw_rb["drawings"]["bracket_shaft_asm"]["inspect"]["bom_part_row_count"] = json!(0);
+        assert!(!evaluate_and_write_report(&drw_spec, &drw_rb, &tmp).unwrap().passed);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

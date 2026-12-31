@@ -18,7 +18,7 @@
   <a href="https://www.tensorblock.co/mcp/servers/github-rime187-sworks-mcp-1f574d66"><img src="https://mcp-index.tensorblock.co/v1/servers/github-rime187-sworks-mcp-1f574d66/badge.svg" alt="Indexed on TensorBlock MCP Index" /></a>
 </p>
 
-**`sworks-mcp`** is a lightweight, **Spec-First** **Rust MCP server** (`sworks-mcp.exe`, ~5.6 MB) paired with a thin **Python `win32com` SolidWorks 2021–2026 runtime** (`sw_kit`), JSON Schema Draft 2020-12 contract gating, and 3 Agent Skills for AI-driven 3D mechanical modeling, assembly, geometry & interference verification, multi-view rendering, and AP214 STEP / STL export.
+**`sworks-mcp`** is a lightweight, **Spec-First** **Rust MCP server** (`sworks-mcp.exe`, ~5.6 MB) paired with a thin **Python `win32com` SolidWorks 2021–2026 runtime** (`sw_kit`), JSON Schema Draft 2020-12 contract gating, and 4 Agent Skills for AI-driven 3D mechanical modeling, assembly, geometry & interference verification, multi-view rendering, **GB/ISO/ANSI 2D engineering drawings** (`.SLDDRW`, BOM & AutoBalloon, `pack=true` multi-page PDF drawing packs, `1:1` DXF/DWG, and one-click `.STEP`-to-2D), and AP214 STEP / STL export.
 
 ---
 
@@ -29,8 +29,11 @@
   - Single stripped native Windows binary (`sworks-mcp.exe`, ~5.6 MB) supporting **Stdio MCP** (default), **Streamable HTTP MCP** (`--http 127.0.0.1:<port>`), and direct **CLI** subcommands.
   - Persistent warm JSON-lines Python COM worker with automatic crash/timeout kill & respawn, pure-Rust Win32 offline fast paths, cross-process `LockFileEx` locking, GBK `MAX_PATH` guard, and RAII `.scratch/` temporary script auto-cleanup.
 - **Spec-First Hard Gate & 3+1 Defenses**:
-  - Blocks modeling, assembly, verification, rendering, export, and finalization until a schema-valid `spec.json` is initialized via `cad_spec_init`.
+  - Blocks 3D modeling, assembly, custom `cad_run_script`, verification, rendering, 3D export, and finalization until a schema-valid `spec.json` is initialized via `cad_spec_init`.
   - Enforces per-feature volume delta checks, zero orphan sketches, body count & feature error checks, concave cylindrical hole readback, assembly interference detection with focused highlight PNGs, and `StepCheck` identity verification on AP214 STEP output.
+- **One-Click 3D-to-2D Engineering Drawings (`cad_drawing`) & 2D 4-Line Defense**:
+  - Dual-mode 2D drawing engine: works inside a Spec-First task (with optional `drawings[]` verified by `cad_verify`) **or** standalone Spec-free directly on any existing `.SLDPRT`, `.SLDASM`, or `.STEP`/`.STP` file.
+  - Geometry-adaptive GB/ISO/ANSI sheet & scale layout (prismatic parts, axisymmetric horizontal shafts, and BOM + `AutoBalloon5` assemblies), `pack=true` cascaded part drawings + merged `<stem>_pack.pdf`, auto-reflow on `IView::GetOutline()` collisions, forced `1:1` millimeter DXF/DWG output, and `DrawingCheck` verification.
 - **Isolated Dedicated SolidWorks Instance**: Launches and attaches strictly to its own `PID + creation_time` SolidWorks process via ROT (`SolidWorks_PID_<pid>`) — never attaches to or closes your personal SolidWorks windows, and backs up & restores all modified user preferences.
 - **Universal AI Client Compatibility**: Works out of the box with **Cursor**, **Claude Code**, **Claude Desktop**, **Antigravity**, **OpenAI Codex CLI**, **Windsurf**, **VS Code (GitHub Copilot)**, **Cline / Roo Code**, **OpenCode**, and any standard Stdio or Streamable HTTP MCP client.
 
@@ -241,19 +244,20 @@ Add to `cline_mcp_settings.json` (or Roo Code MCP settings):
 
 ---
 
-## 9 MCP Tools
+## 10 MCP Tools
 
 | Tool | Gate | Purpose |
 |---|---|---|
 | `cad_doctor` | Open | Verifies SolidWorks 2021–2026 discovery, `swconst.tlb` enums, Python/`pywin32`, templates, virtual TUN adapters, session state, and GBK `MAX_PATH`. |
 | `cad_session` | Open | Manages dedicated SolidWorks instance (`start`, `status`, `recycle`, `shutdown`) via Win32 `PID + creation_time`. |
 | `cad_spec_init` | Unlocks | Validates `spec.json` against `spec.schema.json` (Draft 2020-12), checks GBK `MAX_PATH`, initializes `runs/<task_id>/`, and unlocks gated tools. |
-| `cad_run_script` | **Spec-First** | Executes a `part` or `assembly` Python `sw_kit` script in the warm worker under Win32 `LockFileEx` + timeout kill; deletes `.py` immediately on success and retains only `.scratch/last_failed.py` on failure. |
-| `cad_inspect` | Open | Read-only inspection of `.SLDPRT` / `.SLDASM` (features, dimensions, bodies, volume, bbox, concave cylindrical holes, components, interferences). |
-| `cad_verify` | **Spec-First** | Independently verifies all task parts & assemblies against `spec.json`, captures focused interference-highlight PNGs on collision, and writes `checks/report.{json,md}`. |
+| `cad_run_script` | **Spec-First** | Executes a `part`, `assembly`, or `drawing` (`DrawingBuilder`) Python `sw_kit` script in the warm worker under Win32 `LockFileEx` + timeout kill; deletes `.py` immediately on success and retains only `.scratch/last_failed.py` on failure. |
+| `cad_drawing` | **Dual-Mode** | Generates GB/ISO/ANSI 2D engineering drawings (`.SLDDRW` + `.PDF` + `1:1 .DXF` + `.PNG` preview, optional `.DWG`) from task models or standalone `.SLDPRT` / `.SLDASM` / `.STEP` files, supporting BOM + `AutoBalloon5` and `pack=true` multi-page PDF drawing packs with `DrawingCheck`. |
+| `cad_inspect` | Open | Read-only inspection of `.SLDPRT`, `.SLDASM`, and `.SLDDRW` (features, dimensions, bodies, volume, bbox, concave cylindrical holes, components, interferences, drawing views/sheets/balloons/BOM tables). |
+| `cad_verify` | **Spec-First** | Independently verifies all task parts, assemblies, and optional `drawings[]` against `spec.json`, captures focused interference-highlight PNGs on collision, and writes `checks/report.{json,md}`. |
 | `cad_render` | **Spec-First** | Renders shaded multi-view PNGs (`SaveBMP` → `zlib` PNG, language-independent `swStandardViews_e`) into `runs/<task_id>/images/`. |
-| `cad_export` | **Spec-First** | Exports AP214 STEP (with `StepCheck` identity verification) and optional single-file STL into `runs/<task_id>/exports/`. |
-| `cad_finalize` | **Spec-First** | Removes `.scratch/`, closes task docs, releases SW working-dir lock, restores user SW preferences, writes `manifest.json`, and optionally shuts down SW. |
+| `cad_export` | **Spec-First** *(Open for `.SLDDRW`)* | Exports `.SLDPRT`/`.SLDASM` to AP214 STEP (`StepCheck`) and optional single-file STL, or `.SLDDRW` to `PDF` / `1:1 DXF` / `DWG` / `PNG` (`DrawingCheck`). |
+| `cad_finalize` | **Spec-First** | Removes `.scratch/`, closes task docs, releases SW working-dir lock, restores user SW preferences, writes `manifest.json` (including `drawings`), and optionally shuts down SW. |
 
 ---
 
@@ -271,7 +275,7 @@ sworks-mcp/
 ├── AGENTS.md                   # Engineering & modeling rules
 ├── rules/AGENTS.md             # Antigravity persistent plugin rules
 ├── docs/sw_calibration.md      # SolidWorks 2021-2026 official API & COM calibration reference
-├── skills/                     # 3 Agent Skills: sw-spec-planner, sw-part-modeling, sw-assembly-verify
+├── skills/                     # 4 Agent Skills: sw-spec-planner, sw-part-modeling, sw-assembly-verify, sw-drawing-2d
 ├── src/                        # Rust MCP server (Stdio / HTTP / CLI), Spec-First gate, warm worker pool
 ├── sw_kit/                     # Python SolidWorks 2021-2026 COM runtime & warm JSON-lines worker
 └── tests/                      # demo_spec.json, integration_tests.rs, test_sw_kit.py, e2e_sw.py
@@ -288,17 +292,17 @@ cargo build --release
 # Rust unit + integration tests (no SolidWorks launch required)
 cargo test
 
-# Python pure-logic unit tests (incl. SW 2021-2026 compat & swconst.tlb tests)
+# Python pure-logic unit tests (incl. SW 2021-2026 compat, drawing reflow, PDF merger & DrawingCheck)
 python -m unittest tests/test_sw_kit.py
 
-# Full live SolidWorks E2E acceptance (Stdio MCP + HTTP /mcp, all 9 tools)
+# Full live SolidWorks E2E acceptance (Stdio MCP + HTTP /mcp, all 10 tools + 2D drawings + STEP-to-2D)
 python tests/e2e_sw.py
 ```
 
-## v1 Scope Boundaries
+## Scope Boundaries
 
-- **Included**: 3D core loop (`.SLDPRT`, `.SLDASM`, `cad_verify`, multi-view PNG renders, AP214 STEP + `StepCheck`, single-file STL) across **SolidWorks 2021–2026**.
-- **Excluded in v1**: 2D `.SLDDRW` drawings / DXF / PDF / BOM tables and external STEP reverse-engineering.
+- **Included**: Full **3D + 2D engineering loop** across **SolidWorks 2021–2026** — parametric `.SLDPRT` parts, `.SLDASM` assemblies, `cad_verify`, multi-view PNG renders, AP214 STEP (`StepCheck`) & single-file STL, `.SLDDRW` GB/ISO/ANSI 2D engineering drawings (`cad_drawing` & `DrawingBuilder`), BOM tables & `AutoBalloon5`, `pack=true` multi-page PDF drawing packs, `1:1` DXF/DWG & PDF export (`DrawingCheck`), and direct `.STEP`/`.STP` import-to-2D drawing generation.
+- **Out of Scope**: External STEP reverse-engineering into parametric 3D feature trees.
 
 ## Glama MCP Listing
 

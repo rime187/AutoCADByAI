@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from sw_kit import com_safe, compat, export, inspect, part, render, runner, session  # noqa: E402
+from sw_kit import DrawingBuilder, com_safe, compat, drawing, export, inspect, part, render, runner, session  # noqa: E402
 from sw_kit.assembly import Xf  # noqa: E402
 
 
@@ -1179,6 +1179,594 @@ class TestSolidWorks2021To2026Compat(unittest.TestCase):
         m = mb.add_mate(com_safe.SW_MATE_CONCENTRIC, [("A", "FACE"), ("B", "FACE")], name="Concentric1")
         self.assertEqual(created_mates, [com_safe.SW_MATE_CONCENTRIC])
         self.assertEqual(m.Name, "Concentric1")
+
+
+class TestDrawing2DEngineAndChecks(unittest.TestCase):
+    def test_tlb_drawing_enums_and_template_resolvers(self) -> None:
+        installs = compat.discover_installations()
+        if installs and installs[0].get("swconst_tlb"):
+            enums = compat.load_tlb_enums(installs[0]["dir"])
+            self.assertEqual(enums["swDefaultTemplateDrawing"], 10)
+            self.assertEqual(enums["swExportPdfData"], 1)
+            self.assertEqual(enums["swDxfOutputNoScale"], 136)
+            self.assertEqual(enums["swDxfMultiSheetOption"], 253)
+            self.assertEqual(enums["swDrawing1stAngleProjection"], 1)
+            self.assertEqual(enums["swDrawing3rdAngleProjection"], 2)
+            self.assertEqual(enums["swBOMConfigurationAnchor_BottomRight"], 4)
+            self.assertEqual(enums["swBomType_TopLevelOnly"], 2)
+            self.assertEqual(enums["swHIDDEN_GREYED"], 1)
+            self.assertEqual(enums["swHIDDEN"], 2)
+            self.assertEqual(enums["swSHADED_EDGES"], 7)
+
+            applied = compat.apply_tlb_enums(com_safe, installs[0]["dir"])
+            self.assertGreaterEqual(applied, 60)
+            self.assertEqual(com_safe.SW_PREF_INT_DXF_OUTPUT_1TO1_SCALE, 136)
+
+            drwdot, slddrt = compat.resolve_drawing_template_and_format(None, "A3", standard="gb", year=installs[0]["year"], sw_dir=installs[0]["dir"])
+            self.assertTrue(Path(drwdot).is_file())
+            self.assertEqual(Path(drwdot).suffix.lower(), ".drwdot")
+            if slddrt is not None:
+                self.assertTrue(Path(slddrt).is_file())
+                self.assertEqual(Path(slddrt).suffix.lower(), ".slddrt")
+            bom_tpl = compat.resolve_bom_template(None, standard="gb", year=installs[0]["year"], sw_dir=installs[0]["dir"])
+            self.assertTrue(Path(bom_tpl).is_file())
+            self.assertEqual(Path(bom_tpl).suffix.lower(), ".sldbomtbt")
+
+    def test_doc_pool_forces_visible_true_for_slddrw(self) -> None:
+        invis_calls: list[tuple[bool, int]] = []
+
+        class FakeDrwDoc:
+            def __init__(self, path: str) -> None:
+                self._path = path
+                self.Visible = True
+            def GetPathName(self) -> str: return self._path
+            def GetTitle(self) -> str: return Path(self._path).name
+            def ResolveAllLightWeightComponents(self, _warn: bool) -> int: return 0
+
+        class FakeApp:
+            def DocumentVisible(self, val: bool, dtype: int) -> None:
+                invis_calls.append((bool(val), int(dtype)))
+            def OpenDoc6(self, path: str, *_args) -> FakeDrwDoc:
+                return FakeDrwDoc(path)
+            def CloseDoc(self, _name: str) -> None:
+                pass
+            def GetOpenDocumentByName(self, _p: str) -> object:
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            drw_file = Path(tmp) / "test.SLDDRW"
+            drw_file.write_text("drw", encoding="utf-8")
+            app = FakeApp()
+            # Even if caller passes visible=False, .SLDDRW MUST stay visible=True (both cold & pooled)
+            with com_safe.borrow_doc(app, drw_file, visible=False) as d1:
+                self.assertTrue(d1.Visible)
+            pool = com_safe.DocPool(max_docs=4)
+            com_safe.set_warm_pool(pool)
+            try:
+                with com_safe.borrow_doc(app, drw_file, visible=False) as d2:
+                    self.assertTrue(d2.Visible)
+            finally:
+                com_safe.set_warm_pool(None)
+            self.assertEqual(invis_calls, [], "DocumentVisible(False, SW_DOC_DRAWING) must never be called")
+
+    def test_dxf_prefs_backup_configure_and_readback_restore(self) -> None:
+        class FakeDxfApp:
+            def __init__(self) -> None:
+                self.ints = {
+                    com_safe.SW_PREF_INT_DXF_OUTPUT_NO_SCALE: 0,
+                    com_safe.SW_PREF_INT_DXF_VERSION: 4,
+                    com_safe.SW_PREF_INT_DXF_MULTI_SHEET_OPTION: 2,
+                }
+                self.doubles = {com_safe.SW_PREF_DBL_DXF_OUTPUT_SCALE_FACTOR: 2.0}
+                self.toggles = {
+                    com_safe.SW_PREF_TOGGLE_DXF_DONT_SHOW_MAP: False,
+                    com_safe.SW_PREF_TOGGLE_DXF_MAPPING: True,
+                    com_safe.SW_PREF_TOGGLE_INPUT_DIM_VAL_ON_CREATE: True,
+                }
+                self.corrupt_readback = False
+
+            def GetUserPreferenceIntegerValue(self, k: int) -> int:
+                return 999 if self.corrupt_readback else self.ints[k]
+            def SetUserPreferenceIntegerValue(self, k: int, v: int) -> None:
+                self.ints[k] = int(v)
+            def GetUserPreferenceDoubleValue(self, k: int) -> float:
+                return self.doubles[k]
+            def SetUserPreferenceDoubleValue(self, k: int, v: float) -> None:
+                self.doubles[k] = float(v)
+            def GetUserPreferenceToggle(self, k: int) -> bool:
+                return self.toggles[k]
+            def SetUserPreferenceToggle(self, k: int, v: bool) -> None:
+                self.toggles[k] = bool(v)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp)
+            app = FakeDxfApp()
+            session.configure_dxf_export_prefs(app, cdir, scale_1to1=True, multi_sheet=False)
+            self.assertTrue((cdir / "sw_dxf_prefs_orig.json").is_file())
+            self.assertFalse(session._prefs_clean(cdir))
+            self.assertEqual(app.ints[com_safe.SW_PREF_INT_DXF_OUTPUT_NO_SCALE], 1)
+            self.assertAlmostEqual(app.doubles[com_safe.SW_PREF_DBL_DXF_OUTPUT_SCALE_FACTOR], 1.0)
+            self.assertTrue(app.toggles[com_safe.SW_PREF_TOGGLE_DXF_DONT_SHOW_MAP])
+            self.assertFalse(app.toggles[com_safe.SW_PREF_TOGGLE_DXF_MAPPING])
+
+            # Readback mismatch must keep sw_dxf_prefs_orig.json on disk
+            app.corrupt_readback = True
+            with self.assertRaises(RuntimeError):
+                session.restore_dxf_prefs(app, cdir)
+            self.assertTrue((cdir / "sw_dxf_prefs_orig.json").is_file())
+
+            # Verified restore removes backup file and restores every original user preference
+            app.corrupt_readback = False
+            self.assertTrue(session.restore_all_prefs(app, cdir))
+            self.assertTrue(session._prefs_clean(cdir))
+            self.assertEqual(app.ints[com_safe.SW_PREF_INT_DXF_OUTPUT_NO_SCALE], 0)
+            self.assertEqual(app.ints[com_safe.SW_PREF_INT_DXF_MULTI_SHEET_OPTION], 2)
+            self.assertAlmostEqual(app.doubles[com_safe.SW_PREF_DBL_DXF_OUTPUT_SCALE_FACTOR], 2.0)
+            self.assertFalse(app.toggles[com_safe.SW_PREF_TOGGLE_DXF_DONT_SHOW_MAP])
+            self.assertTrue(app.toggles[com_safe.SW_PREF_TOGGLE_DXF_MAPPING])
+
+    def test_geometry_classifier_axisymmetric_prismatic_and_assembly(self) -> None:
+        # 1. stepped_shaft: 30 x 30 x 70 mm single-body revolved shaft -> axisymmetric along Z
+        shaft_insp = {
+            "kind": "part",
+            "body_count": 1,
+            "span_mm": [30.0, 30.0, 70.0],
+            "bbox_mm": [-15.0, -15.0, 0.0, 15.0, 15.0, 70.0],
+            "volume_mm3": math.pi * (10.0**2 * 24.0 + 15.0**2 * 16.0 + 8.0**2 * 30.0),
+            "holes": [],
+        }
+        shaft_fs = {"cyl_cone_count": 3, "convex_cyl_count": 3, "concave_cyl_count": 0, "side_planar_count": 0, "cyl_cone_area_ratio": 0.78}
+        g_shaft = drawing.classify_geometry(shaft_insp, face_stats=shaft_fs)
+        self.assertEqual(g_shaft["geometry_class"], "axisymmetric")
+        self.assertEqual(g_shaft["axis"], "Z")
+        self.assertFalse(g_shaft["has_coaxial_bore"])
+
+        # Pure-dict fallback without face_stats also classifies stepped_shaft as axisymmetric
+        self.assertEqual(drawing.classify_geometry(shaft_insp)["geometry_class"], "axisymmetric")
+
+        # 2. Hollow bushing along Y with coaxial through-bore -> axisymmetric + has_coaxial_bore=True
+        bushing_insp = {
+            "kind": "part",
+            "body_count": 1,
+            "span_mm": [40.0, 55.0, 40.0],
+            "bbox_mm": [-20.0, 0.0, -20.0, 20.0, 55.0, 20.0],
+            "holes": [{"axis": "Y", "center_mm": [0.0, 27.5, 0.0], "diameter_mm": 20.0}],
+        }
+        bushing_fs = {"cyl_cone_count": 2, "convex_cyl_count": 1, "concave_cyl_count": 1, "side_planar_count": 0, "cyl_cone_area_ratio": 0.82}
+        g_bush = drawing.classify_geometry(bushing_insp, face_stats=bushing_fs)
+        self.assertEqual(g_bush["geometry_class"], "axisymmetric")
+        self.assertEqual(g_bush["axis"], "Y")
+        self.assertTrue(g_bush["has_coaxial_bore"])
+
+        # 3. Square block 60 x 60 x 20 mm (equal X/Y spans, but planar side faces dominate) -> prismatic!
+        sq_plate_insp = {
+            "kind": "part",
+            "body_count": 1,
+            "span_mm": [60.0, 60.0, 20.0],
+            "volume_mm3": 60.0 * 60.0 * 20.0,
+            "holes": [],
+        }
+        sq_plate_fs = {"cyl_cone_count": 0, "convex_cyl_count": 0, "concave_cyl_count": 0, "side_planar_count": 4, "cyl_cone_area_ratio": 0.0}
+        self.assertEqual(drawing.classify_geometry(sq_plate_insp, face_stats=sq_plate_fs)["geometry_class"], "prismatic")
+        self.assertEqual(drawing.classify_geometry(sq_plate_insp)["geometry_class"], "prismatic")
+
+        # 4. bracket 96 x 64 x 62 mm -> prismatic; assembly -> assembly
+        self.assertEqual(drawing.classify_geometry({"kind": "part", "body_count": 1, "span_mm": [96.0, 62.0, 64.0]})["geometry_class"], "prismatic")
+        self.assertEqual(drawing.classify_geometry({"kind": "assembly", "span_mm": [96.0, 92.0, 62.0]})["geometry_class"], "assembly")
+
+    def test_gb_scale_parsing_and_sheet_collision_reflow(self) -> None:
+        self.assertEqual(drawing.parse_scale_ratio("1:2.5"), (2, 5))
+        self.assertEqual(drawing.parse_scale_ratio("2:5"), (2, 5))
+        self.assertEqual(drawing.format_scale_label(2, 5), "1:2.5")
+        self.assertEqual(drawing.parse_scale_ratio("2:1"), (2, 1))
+        self.assertEqual(drawing.resolve_projection("gb", None), ("first_angle", True))
+        self.assertEqual(drawing.resolve_projection("ansi", None), ("third_angle", False))
+        self.assertEqual(drawing.resolve_projection("gb", "third_angle"), ("third_angle", False))
+
+        # 1. stepped_shaft (70 x 30 mm axisymmetric) fits cleanly at 1:1 on A4 or A3 with zero collisions
+        shaft_views = drawing.estimate_unscaled_view_spans_mm([30.0, 30.0, 70.0], "axisymmetric", axis="Z")
+        sh_sheet, sh_scale, sh_layout, _ = drawing.plan_initial_sheet_and_scale(shaft_views, sheet_size="auto", scale="auto", is_assembly=False)
+        self.assertIn(sh_sheet, ("A4", "A3"))
+        self.assertEqual(sh_scale, (1, 1))
+        self.assertTrue(sh_layout["fits"], sh_layout["issues"])
+
+        # 2. Assembly with BOM always selects at least A3 in auto mode
+        asm_views = drawing.estimate_unscaled_view_spans_mm([96.0, 62.0, 92.0], "assembly")
+        asm_sheet, asm_scale, asm_layout, _ = drawing.plan_initial_sheet_and_scale(asm_views, sheet_size="auto", scale="auto", is_assembly=True, bom_rows=3)
+        self.assertNotEqual(asm_sheet, "A4")
+        self.assertIn(asm_sheet, ("A3", "A2"))
+        self.assertTrue(asm_layout["fits"], asm_layout["issues"])
+
+        # 3. Large 650 x 420 x 380 mm machine frame on fixed A3 automatically steps down GB scale to avoid collision
+        huge_views = drawing.estimate_unscaled_view_spans_mm([650.0, 380.0, 420.0], "prismatic")
+        lg_sheet, lg_scale, lg_layout, _ = drawing.plan_initial_sheet_and_scale(huge_views, sheet_size="A3", scale="auto", is_assembly=False)
+        self.assertEqual(lg_sheet, "A3")
+        self.assertLess(lg_scale[0] / lg_scale[1], 0.3)
+        self.assertTrue(lg_layout["fits"], lg_layout["issues"])
+
+        # 4. Fixed 1:1 scale on 220 x 140 x 120 mm part upgrades sheet size beyond A4
+        fixed_views = drawing.estimate_unscaled_view_spans_mm([220.0, 140.0, 120.0], "prismatic")
+        up_sheet, up_scale, up_layout, _ = drawing.plan_initial_sheet_and_scale(fixed_views, sheet_size="auto", scale="1:1", is_assembly=False)
+        self.assertEqual(up_scale, (1, 1))
+        self.assertIn(up_sheet, ("A2", "A1", "A0"))
+        self.assertTrue(up_layout["fits"], up_layout["issues"])
+
+    def test_drawing_check_pdf_dxf_dwg_and_png(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Valid & invalid DXF
+            ok_dxf = tdir / "ok.dxf"
+            ok_dxf.write_text(
+                "0\nSECTION\n2\nHEADER\n0\nENDSEC\n"
+                "0\nSECTION\n2\nENTITIES\n"
+                "0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n11\n96.0\n21\n0.0\n"
+                "0\nCIRCLE\n8\n0\n10\n48.0\n20\n32.0\n40\n10.0\n"
+                "0\nENDSEC\n0\nEOF\n",
+                encoding="ascii",
+            )
+            chk_dxf = export.verify_dxf_file(ok_dxf)
+            self.assertTrue(chk_dxf["passed"], chk_dxf["summary"])
+            self.assertEqual(chk_dxf["geom_entity_count"], 2)
+
+            empty_dxf = tdir / "empty.dxf"
+            empty_dxf.write_text("0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n", encoding="ascii")
+            self.assertFalse(export.verify_dxf_file(empty_dxf)["passed"])
+
+            # Valid & invalid DWG
+            ok_dwg = tdir / "ok.dwg"
+            ok_dwg.write_bytes(b"AC1027" + b"\x00" * 128)
+            self.assertTrue(export.verify_dwg_file(ok_dwg)["passed"])
+            bad_dwg = tdir / "bad.dwg"
+            bad_dwg.write_bytes(b"NOTDWG" + b"\x00" * 128)
+            self.assertFalse(export.verify_dwg_file(bad_dwg)["passed"])
+
+            # Valid & invalid PNG
+            ok_png = tdir / "ok.png"
+            ok_png.write_bytes(
+                b"\x89PNG\r\n\x1a\n"
+                + render._png_chunk(b"IHDR", b"\x00\x00\x00\x10\x00\x00\x00\x10\x08\x02\x00\x00\x00")
+                + render._png_chunk(b"IDAT", b"\x78\x9c\x63\x00\x00\x00\x01\x00\x01")
+                + render._png_chunk(b"IEND", b"")
+            )
+            chk_png = export.verify_png_file(ok_png)
+            self.assertTrue(chk_png["passed"], chk_png["summary"])
+            self.assertEqual((chk_png["width"], chk_png["height"]), (16, 16))
+            bad_png = tdir / "bad.png"
+            bad_png.write_bytes(b"BMnotapng")
+            self.assertFalse(export.verify_png_file(bad_png)["passed"])
+
+    def test_pure_python_lossless_multipage_pdf_merger_xref_and_objstm(self) -> None:
+        import zlib
+
+        def _make_classic_pdf(label: str, media_box: str = "[0 0 842 595]") -> bytes:
+            stream_payload = zlib.compress(f"BT /F1 12 Tf 72 500 Td ({label}) Tj ET".encode("ascii"))
+            objs = [
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                f"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox {media_box} /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".encode("ascii"),
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n",
+                f"4 0 obj\n<< /Length {len(stream_payload)} /Filter /FlateDecode >>\nstream\n".encode("ascii") + stream_payload + b"\nendstream\nendobj\n",
+                b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+            ]
+            buf = bytearray(b"%PDF-1.4\n")
+            offs = []
+            for o in objs:
+                offs.append(len(buf))
+                buf.extend(o)
+            xref_pos = len(buf)
+            buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+            for off in offs:
+                buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+            buf.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+            return bytes(buf)
+
+        def _make_objstm_pdf(label: str) -> bytes:
+            # PDF 1.5+ file where Catalog(1), Pages(2), and Page(3) are packed inside a compressed /Type /ObjStm (obj 10)
+            o1 = b"<< /Type /Catalog /Pages 2 0 R >>"
+            o2 = b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>"
+            o3 = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1191 842] /Resources << >> /Contents 4 0 R >>"
+            idx_hdr = f"1 0 2 {len(o1) + 1} 3 {len(o1) + len(o2) + 2} ".encode("ascii")
+            raw_objstm = idx_hdr + o1 + b"\n" + o2 + b"\n" + o3
+            comp_objstm = zlib.compress(raw_objstm)
+            content_bytes = f"BT ({label}) Tj ET".encode("ascii")
+            buf = bytearray(b"%PDF-1.6\n")
+            buf.extend(f"4 0 obj\n<< /Length {len(content_bytes)} >>\nstream\n".encode("ascii") + content_bytes + b"\nendstream\nendobj\n")
+            buf.extend(
+                f"10 0 obj\n<< /Type /ObjStm /N 3 /First {len(idx_hdr)} /Filter /FlateDecode /Length {len(comp_objstm)} >>\nstream\n".encode("ascii")
+                + comp_objstm
+                + b"\nendstream\nendobj\n"
+            )
+            buf.extend(b"11 0 obj\n<< /Type /XRef /Root 1 0 R /Size 12 /Length 0 >>\nstream\n\nendstream\nendobj\nstartxref\n0\n%%EOF\n")
+            return bytes(buf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            p_asm = tdir / "asm.pdf"
+            p_part1 = tdir / "bracket.pdf"
+            p_part2 = tdir / "shaft.pdf"
+            p_asm.write_bytes(_make_objstm_pdf("ASM_SHEET_A3"))
+            p_part1.write_bytes(_make_classic_pdf("BRACKET_PART_1", "[0 0 1191 842]"))
+            p_part2.write_bytes(_make_classic_pdf("SHAFT_PART_2", "[0 0 842 595]"))
+
+            # Verify verify_pdf_file detects page inside ObjStm PDF too!
+            chk_single_objstm = export.verify_pdf_file(p_asm)
+            self.assertTrue(chk_single_objstm["passed"], chk_single_objstm["summary"])
+            self.assertEqual(chk_single_objstm["page_count"], 1)
+
+            out_pack = tdir / "bracket_shaft_asm_pack.pdf"
+            merged = drawing.merge_pdfs([p_asm, p_part1, p_part2], out_pack)
+            self.assertEqual(merged["page_count"], 3)
+            self.assertEqual(merged["source_count"], 3)
+            self.assertTrue(merged["drawing_check"]["passed"])
+            self.assertEqual(merged["drawing_check"]["page_count"], 3)
+
+            pack_bytes = out_pack.read_bytes()
+            # Inherited /MediaBox and /Resources from parent /Pages must be preserved on leaf pages
+            self.assertIn(b"[0 0 842 595]", pack_bytes)
+            self.assertIn(b"[0 0 1191 842]", pack_bytes)
+            self.assertIn(b"/BaseFont /Helvetica", pack_bytes)
+
+    def test_inspect_drawing_doc_top_and_bottom_gb_bom_headers(self) -> None:
+        class FakeNote:
+            def __init__(self, text: str, balloon: bool = False, nxt: object = None) -> None:
+                self._txt = text
+                self._bal = balloon
+                self._nxt = nxt
+            def IsBomBalloon(self) -> bool: return self._bal
+            def HasBalloon(self) -> bool: return self._bal
+            def GetText(self) -> str: return self._txt
+            def GetNext(self) -> object: return self._nxt
+
+        class FakeDispDim:
+            def __init__(self, nxt: object = None) -> None:
+                self._nxt = nxt
+            def GetNext5(self) -> object: return self._nxt
+
+        class FakeBomTable:
+            Type = com_safe.SW_TABLE_TYPE_BOM
+            TotalRowCount = 3
+            TotalColumnCount = 3
+            # GB bottom-header BOM table: rows 0 & 1 are parts, row 2 is bottom header
+            _cells = [
+                ["2", "stepped_shaft", "1"],
+                ["1", "bracket", "1"],
+                ["序号", "代号/名称", "数量"],
+            ]
+            def GetHeaderStyle(self) -> int: return 2
+            def GetHeaderCount(self) -> int: return 1
+            def GetComponentsCount(self, row: int) -> int: return 1 if row in (0, 1) else 0
+            def DisplayedText(self, r: int, c: int) -> str: return self._cells[r][c]
+            def GetNext(self) -> object: return None
+
+        class FakeView:
+            def __init__(self, name: str, model: str, orient: str, outline: list[float], edges: int, dims: object, note: object, tbl: object, nxt: object) -> None:
+                self._name = name
+                self._model = model
+                self._orient = orient
+                self._outline = outline
+                self._edges = edges
+                self._dims = dims
+                self._note = note
+                self._tbl = tbl
+                self._nxt = nxt
+            def GetName2(self) -> str: return self._name
+            def GetReferencedModelName(self) -> str: return self._model
+            def GetOrientationName(self) -> str: return self._orient
+            def GetOutline(self) -> list[float]: return self._outline
+            def GetVisibleEntityCount2(self, _comp: object, et: int) -> int: return self._edges if et == 1 else 0
+            def GetFirstDisplayDimension5(self) -> object: return self._dims
+            def GetFirstNote(self) -> object: return self._note
+            def GetFirstTableAnnotation(self) -> object: return self._tbl
+            def GetNextView(self) -> object: return self._nxt
+
+        class FakeSheet:
+            def GetName(self) -> str: return "Sheet1"
+            def GetProperties2(self) -> list[float]:
+                return [float(com_safe.SW_PAPER_A3), 12.0, 2.0, 5.0, 1.0, 0.420, 0.297, 1.0]
+
+        v_iso = FakeView("Drawing View3", "asm.SLDASM", "*Isometric", [0.30, 0.18, 0.39, 0.27], 18, None, None, None, None)
+        v_main = FakeView(
+            "Drawing View1", "asm.SLDASM", "*Front", [0.05, 0.16, 0.18, 0.26], 24,
+            FakeDispDim(FakeDispDim(None)),
+            FakeNote("1", True, FakeNote("2", True, None)),
+            FakeBomTable(),
+            v_iso,
+        )
+        v_sheet = FakeView("Sheet1", "", "", [0.0, 0.0, 0.420, 0.297], 0, None, FakeNote("技术要求\r\n1. 无毛刺", False), None, v_main)
+
+        class FakeDrwDoc:
+            Extension = type("E", (), {"CustomPropertyManager": lambda self, _c: type("CPM", (), {"GetNames": lambda s: ["Title"], "Get": lambda s, k: "总装图"})()})()
+            def GetSheetNames(self) -> list[str]: return ["Sheet1"]
+            def GetCurrentSheet(self) -> FakeSheet: return FakeSheet()
+            def GetFirstView(self) -> FakeView: return v_sheet
+            FirstFeature = None
+
+        info = inspect._inspect_drawing_doc(FakeDrwDoc(), "D:/runs/t1/drawings/asm.SLDDRW")
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["kind"], "drawing")
+        self.assertEqual(info["sheet_size"], "A3")
+        self.assertEqual(info["scale"], "1:2.5")
+        self.assertAlmostEqual(info["scale_ratio"], 0.4)
+        self.assertEqual(info["projection"], "first_angle")
+        self.assertEqual(info["view_count"], 2)
+        self.assertEqual(info["dimension_count"], 2)
+        self.assertEqual(info["balloon_count"], 2)
+        self.assertEqual(info["note_count"], 1)
+        self.assertEqual(info["bom_part_row_count"], 2)
+        self.assertEqual(info["bom_tables"][0]["headers"], ["序号", "代号/名称", "数量"])
+
+    def test_runner_drawing_cli_run_script_kind_drawing_and_verify_readback(self) -> None:
+        parser = runner.build_parser()
+        args = parser.parse_args([
+            "drawing", "--config", "sworks.json", "--file", "bracket_shaft_asm.SLDASM",
+            "--task-dir", "runs/demo", "--pack", "--standard", "gb",
+            "--sheet-size", "A3", "--scale", "1:2.5",
+            "--views", "front", "top", "left", "iso",
+            "--formats", "slddrw", "pdf", "dxf", "png",
+            "--dxf-scale-1to1", "true",
+        ])
+        self.assertEqual(args.command, "drawing")
+        self.assertTrue(args.pack)
+        self.assertEqual(args.sheet_size, "A3")
+        self.assertEqual(args.scale, "1:2.5")
+        self.assertTrue(args.dxf_scale_1to1)
+
+        # Verify run-script --kind drawing injects DrawingBuilder & drawings_dir and tracks .SLDDRW outputs
+        cfg_path = REPO_ROOT / "sworks.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            spec_file = tpath / "spec.json"
+            spec_file.write_text(
+                json.dumps({
+                    "meta": {"task_id": "drw_t1", "name": "DrawingTest", "units": "mm", "description": "d"},
+                    "drawings": [{"id": "bracket", "target_id": "bracket", "target_kind": "part", "formats": ["slddrw", "dxf"], "expected": {"min_views": 3}}],
+                }),
+                encoding="utf-8",
+            )
+            script_file = tpath / "make_drw.py"
+            script_file.write_text(
+                "from pathlib import Path\n"
+                "assert kind == 'drawing'\n"
+                "assert DrawingBuilder is not None\n"
+                "out_drw = Path(drawings_dir) / 'bracket.SLDDRW'\n"
+                "out_drw.write_bytes(b'FAKE_SLDDRW')\n",
+                encoding="utf-8",
+            )
+            fake_out, fake_err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch("sw_kit.session.connect", return_value=(object(), {"pid": 99999})),
+                mock.patch("sw_kit.session.release_dir", return_value=True),
+                contextlib.redirect_stdout(fake_out),
+                contextlib.redirect_stderr(fake_err),
+            ):
+                rc = runner.main([
+                    "run-script", "--config", str(cfg_path), "--kind", "drawing",
+                    "--script", str(script_file), "--task-dir", str(tpath), "--spec", str(spec_file),
+                ])
+            self.assertEqual(rc, 0)
+            payload = json.loads(fake_out.getvalue().strip())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["data"]["kind"], "drawing")
+            self.assertEqual(len(payload["data"]["outputs"]), 1)
+            self.assertTrue(payload["data"]["outputs"][0].endswith("bracket.SLDDRW"))
+
+            # Verify verify-readback checks drawings[] and exported DXF ENTITIES
+            (tpath / "exports").mkdir(parents=True, exist_ok=True)
+            (tpath / "exports" / "bracket.dxf").write_text(
+                "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n",
+                encoding="ascii",
+            )
+            vr_out = io.StringIO()
+            with (
+                mock.patch("sw_kit.session.connect", return_value=(object(), {"pid": 99999})),
+                mock.patch("sw_kit.session.release_dir", return_value=True),
+                mock.patch("sw_kit.inspect.inspect_file", return_value={"ok": True, "kind": "drawing", "view_count": 4, "dimension_count": 5, "balloon_count": 0, "bom_part_row_count": 0, "bom_tables": []}),
+                contextlib.redirect_stdout(vr_out),
+                contextlib.redirect_stderr(fake_err),
+            ):
+                rc2 = runner.main(["verify-readback", "--config", str(cfg_path), "--task-dir", str(tpath), "--spec", str(spec_file)])
+            self.assertEqual(rc2, 0)
+            vr_payload = json.loads(vr_out.getvalue().strip())
+            self.assertTrue(vr_payload["ok"])
+            drw_entry = vr_payload["data"]["drawings"]["bracket"]
+            self.assertTrue(drw_entry["exists"])
+            self.assertTrue(drw_entry["drawing_check"]["passed"])
+            self.assertEqual(drw_entry["inspect"]["view_count"], 4)
+
+    def test_gate6_print_capture_png_placeholder_filter_and_split_step_arcs(self) -> None:
+        # 1. Template placeholder filtering ('“图样代号”', '“图样名称”', 'Material <not specified>')
+        for ph in ("“图样代号”", "图样代号", '"图样名称"', "Material <not specified>", "<not specified>", '"SW-Material@p1.SLDPRT"'):
+            self.assertEqual(drawing.clean_prop_value(ph), "")
+        self.assertEqual(drawing.clean_prop_value("45钢"), "45钢")
+        self.assertEqual(drawing.clean_prop_value("BRACKET-01"), "BRACKET-01")
+        # $PRPSHEET expressions on non-placeholder fields (校核/审核/版本/替代) MUST NOT be overwritten with '45钢'!
+        self.assertNotEqual(drawing.clean_prop_value('$PRPSHEET:"校核"'), "")
+        self.assertIsNone(drawing.placeholder_replacement("校核", '$PRPSHEET:"校核"', "CODE1", "NAME1", "45钢"))
+        self.assertIsNone(drawing.placeholder_replacement("审核", "", "CODE1", "NAME1", "45钢"))
+        self.assertIsNone(drawing.placeholder_replacement("版本", "<none>", "CODE1", "NAME1", "45钢"))
+        self.assertEqual(drawing.placeholder_replacement("代号", "“图样代号”", "CODE1", "NAME1", "45钢"), "CODE1")
+        self.assertEqual(drawing.placeholder_replacement("名称", "“图样名称”", "CODE1", "NAME1", "45钢"), "NAME1")
+        self.assertEqual(drawing.placeholder_replacement("材料", "Material <not specified>", "CODE1", "NAME1", "45钢"), "45钢")
+        self.assertEqual(drawing.placeholder_replacement("", "Material <not specified>", "CODE1", "NAME1", "45钢"), "45钢")
+
+        # 2. Split AP214 STEP 180-deg semicircular hole arcs merge into 1 hole per circle, while 90-deg corner fillets are rejected
+        arcs = [
+            # 4 split mounting holes (each split into two pi-radian semicircular arcs) -> must yield 4 circles, not 8!
+            *(
+                item
+                for hx, hy in ((-0.03, -0.02), (0.03, -0.02), (-0.03, 0.02), (0.03, 0.02))
+                for item in ((hx, hy, 8.0, math.pi, f"arcA_{hx}_{hy}"), (hx, hy, 8.0, math.pi, f"arcB_{hx}_{hy}"))
+            ),
+            # 1 full circle bore (2*pi) -> 1 circle
+            (0.0, 0.04, 20.0, 2.0 * math.pi, "full_bore"),
+            # 2 outer 90-deg corner fillets (pi/2) -> must be rejected!
+            (-0.045, -0.035, 10.0, math.pi * 0.5, "fillet_L"),
+            (0.045, -0.035, 10.0, math.pi * 0.5, "fillet_R"),
+        ]
+        clustered = drawing.cluster_projected_circle_arcs(arcs)
+        by_diam: dict[float, int] = {}
+        for _, _, d_mm, _, _ in clustered:
+            by_diam[d_mm] = by_diam.get(d_mm, 0) + 1
+        self.assertEqual(by_diam, {8.0: 4, 20.0: 1})
+
+        # 3. Print-capture PNG preference backup/restore INCLUDING fresh SW 2023 swTiffPrintDPI=1 uninitialized sentinel!
+        class PrintPngApp:
+            def __init__(self, init_dpi: int = 1) -> None:
+                self.ints = {
+                    com_safe.SW_PREF_INT_TIFF_SCREEN_OR_PRINT: 0,
+                    com_safe.SW_PREF_INT_TIFF_IMAGE_TYPE: 1,
+                    com_safe.SW_PREF_INT_TIFF_PRINT_DPI: init_dpi,
+                }
+                self.toggles = {
+                    com_safe.SW_PREF_TOGGLE_TIFF_USE_SHEET_SIZE: False,
+                    com_safe.SW_PREF_TOGGLE_TIFF_SCALE_TO_FIT: False,
+                    com_safe.SW_PREF_TOGGLE_TIFF_ALL_SHEETS: True,
+                }
+            def GetUserPreferenceIntegerValue(self, k: int) -> int: return self.ints[k]
+            def SetUserPreferenceIntegerValue(self, k: int, v: int) -> None:
+                # Replicate real SW 2023 behavior: rejects swTiffPrintDPI < 50 OR when screen_or_print == 0!
+                if k == com_safe.SW_PREF_INT_TIFF_PRINT_DPI:
+                    if int(v) < 50 or self.ints[com_safe.SW_PREF_INT_TIFF_SCREEN_OR_PRINT] == 0:
+                        return
+                self.ints[k] = int(v)
+            def GetUserPreferenceToggle(self, k: int) -> bool: return self.toggles[k]
+            def SetUserPreferenceToggle(self, k: int, v: bool) -> None: self.toggles[k] = bool(v)
+
+        valid_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + render._png_chunk(b"IHDR", b"\x00\x00\x00\x20\x00\x00\x00\x16\x08\x02\x00\x00\x00")
+            + render._png_chunk(b"IDAT", b"\x78\x9c\x63\x00\x00\x00\x01\x00\x01")
+            + render._png_chunk(b"IEND", b"")
+        )
+        for init_dpi, expected_dpi_after in ((1, 200), (300, 300)):
+            with tempfile.TemporaryDirectory() as tmp:
+                cdir = Path(tmp) / ".cad"
+                out_png = Path(tmp) / "images" / "sheet_drw.png"
+                app = PrintPngApp(init_dpi=init_dpi)
+                seen_print_mode: list[int] = []
+
+                def _fake_save_as(_doc, path, **_kw):
+                    seen_print_mode.append(app.ints[com_safe.SW_PREF_INT_TIFF_SCREEN_OR_PRINT])
+                    Path(path).write_bytes(valid_png)
+                    return str(path)
+
+                fake_doc = type("D", (), {
+                    "Visible": False,
+                    "ClearSelection2": lambda self, _: None,
+                    "ViewZoomtofit2": lambda self: None,
+                    "GraphicsRedraw2": lambda self: None,
+                })()
+                with (
+                    mock.patch("sw_kit.com_safe.activate_doc", return_value=None),
+                    mock.patch("sw_kit.com_safe.save_as", side_effect=_fake_save_as),
+                ):
+                    res = export.export_drawing_png_doc(app, fake_doc, Path(tmp) / "sheet.SLDDRW", out_png, cdir=cdir)
+                self.assertTrue(res["drawing_check"]["passed"])
+                self.assertEqual(seen_print_mode, [1], "Must switch to Print Capture (1) during PNG SaveAs")
+                self.assertEqual(app.ints[com_safe.SW_PREF_INT_TIFF_SCREEN_OR_PRINT], 0)
+                self.assertEqual(app.ints[com_safe.SW_PREF_INT_TIFF_PRINT_DPI], expected_dpi_after)
+                self.assertFalse(app.toggles[com_safe.SW_PREF_TOGGLE_TIFF_USE_SHEET_SIZE])
+                self.assertTrue(app.toggles[com_safe.SW_PREF_TOGGLE_TIFF_ALL_SHEETS])
+                self.assertTrue(session._prefs_clean(cdir))
 
 
 if __name__ == "__main__":

@@ -2,8 +2,8 @@ pub mod http;
 pub mod stdio;
 
 use crate::tools::{
-    self, AppState, DoctorParams, ExportParams, FinalizeParams, InspectParams, RenderParams,
-    RunScriptParams, SessionParams, SpecInitParams, ToolOutcome, VerifyParams,
+    self, AppState, DoctorParams, DrawingParams, ExportParams, FinalizeParams, InspectParams,
+    RenderParams, RunScriptParams, SessionParams, SpecInitParams, ToolOutcome, VerifyParams,
 };
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -21,16 +21,35 @@ pub fn tool_definitions() -> &'static Value {
     static DEFS: OnceLock<Value> = OnceLock::new();
     DEFS.get_or_init(|| {
         let tid = json!({ "type": "string", "description": "Optional task_id overriding the active task." });
-        let file = json!({ "type": "string", "minLength": 1, "description": "Model file (.SLDPRT or .SLDASM)." });
+        let file_3d = json!({ "type": "string", "minLength": 1, "description": "Model file (.SLDPRT or .SLDASM)." });
+        let file_any = json!({ "type": "string", "minLength": 1, "description": "Model or drawing file (.SLDPRT, .SLDASM, or .SLDDRW)." });
         json!([
             tool_def("cad_doctor", "Verify SolidWorks 2021-2026 discovery, Python/pywin32, templates, TUN adapters, session status, and GBK MAX_PATH.", &[], json!({ "task_id": tid })),
             tool_def("cad_session", "Manage dedicated SolidWorks 2021-2026 instance (start, status, recycle, shutdown) via PID + creation time.", &["action"], json!({ "action": { "type": "string", "enum": ["start", "status", "recycle", "shutdown"] } })),
             tool_def("cad_spec_init", "Validate spec.json (Draft 2020-12), check GBK MAX_PATH, create runs/<task_id>/, and unlock Spec-First tools.", &["spec"], json!({ "spec": { "oneOf": [{ "type": "object" }, { "type": "string" }] } })),
-            tool_def("cad_run_script", "Spec-First gated: execute a Python sw_kit script under global SW lock with timeout kill and .scratch/ cleanup.", &["kind", "script"], json!({ "kind": { "type": "string", "enum": ["part", "assembly"] }, "script": { "type": "string", "minLength": 1 }, "task_id": tid, "timeout_secs": { "type": "integer", "minimum": 1 } })),
-            tool_def("cad_inspect", "Read-only inspection of .SLDPRT/.SLDASM (features, bodies, volume, bbox, concave holes, components, interferences).", &["file"], json!({ "file": file, "include_interferences": { "type": "boolean", "default": false }, "task_id": tid })),
-            tool_def("cad_verify", "Spec-First gated: read back parts/assemblies, check interferences (capturing PNGs on failure), and write report.{json,md}.", &[], json!({ "task_id": tid })),
-            tool_def("cad_render", "Spec-First gated: render shaded multi-view PNGs (default iso, front, top, right) into runs/<task_id>/images/.", &["file"], json!({ "file": file, "views": { "type": "array", "items": { "type": "string", "enum": ["iso", "front", "back", "left", "right", "top", "bottom"] } }, "task_id": tid })),
-            tool_def("cad_export", "Spec-First gated: export AP214 STEP/STL into runs/<task_id>/exports/ with StepCheck and preference restoration.", &["file"], json!({ "file": file, "formats": { "type": "array", "items": { "type": "string", "enum": ["step", "stl"] } }, "verify_step": { "type": "boolean", "default": true }, "task_id": tid })),
+            tool_def("cad_run_script", "Spec-First gated: execute a Python sw_kit script (part, assembly, or drawing) under global SW lock with timeout kill and .scratch/ cleanup.", &["kind", "script"], json!({ "kind": { "type": "string", "enum": ["part", "assembly", "drawing"] }, "script": { "type": "string", "minLength": 1 }, "task_id": tid, "timeout_secs": { "type": "integer", "minimum": 1 } })),
+            tool_def("cad_inspect", "Read-only inspection of .SLDPRT/.SLDASM/.SLDDRW (features, bodies, volume, bbox, concave holes, components, interferences, drawing views/dims/BOM).", &["file"], json!({ "file": file_any, "include_interferences": { "type": "boolean", "default": false }, "task_id": tid })),
+            tool_def("cad_verify", "Spec-First gated: read back parts/assemblies/drawings, check interferences (capturing PNGs on failure), and write report.{json,md}.", &[], json!({ "task_id": tid })),
+            tool_def("cad_render", "Spec-First gated: render shaded multi-view PNGs (default iso, front, top, right) into runs/<task_id>/images/.", &["file"], json!({ "file": file_3d, "views": { "type": "array", "items": { "type": "string", "enum": ["iso", "front", "back", "left", "right", "top", "bottom"] } }, "task_id": tid })),
+            tool_def("cad_export", "Export .SLDPRT/.SLDASM (AP214 STEP/STL, Spec-First gated with StepCheck) or .SLDDRW (PDF, 1:1 DXF/DWG, PNG with DrawingCheck) with preference restoration.", &["file"], json!({ "file": file_any, "formats": { "type": "array", "items": { "type": "string", "enum": ["step", "stl", "pdf", "dxf", "dwg", "png"] } }, "verify_step": { "type": "boolean", "default": true }, "task_id": tid })),
+            tool_def("cad_drawing", "Generate GB/ISO/ANSI 2D engineering drawings (.SLDDRW, PDF, 1:1 DXF/DWG, PNG preview, BOM & AutoBalloon, optional pack=true assembly drawing pack) from .SLDPRT/.SLDASM/.STEP/.STP in either Spec-linked or standalone Spec-free mode.", &["file"], json!({
+                "file": { "type": "string", "minLength": 1, "description": "3D source file (.SLDPRT, .SLDASM, .STEP, .STP) or 'all' when a Spec task is active." },
+                "task_id": tid,
+                "out_dir": { "type": "string", "description": "Optional output directory for standalone Spec-free 2D drawing generation." },
+                "pack": { "type": "boolean", "default": false, "description": "For assemblies, cascade 2D drawings for all unique child parts and merge a multi-page pack PDF." },
+                "standard": { "type": "string", "enum": ["gb", "iso", "ansi"], "default": "gb" },
+                "projection": { "type": "string", "enum": ["first_angle", "third_angle"] },
+                "sheet_size": { "type": "string", "enum": ["auto", "A4", "A3", "A2", "A1", "A0"], "default": "auto" },
+                "scale": { "type": "string", "default": "auto" },
+                "template": { "type": "string", "description": "Optional custom .drwdot or .slddrt template path." },
+                "views": { "oneOf": [{ "type": "string", "const": "auto" }, { "type": "array", "items": { "type": "string", "enum": ["auto", "front", "back", "top", "bottom", "left", "right", "iso"] } }] },
+                "sections": { "type": "array", "items": { "type": "object" } },
+                "details": { "type": "array", "items": { "type": "object" } },
+                "formats": { "type": "array", "items": { "type": "string", "enum": ["slddrw", "pdf", "dxf", "dwg", "png"] }, "default": ["slddrw", "pdf", "dxf", "png"] },
+                "dxf_scale_1to1": { "type": "boolean", "default": true },
+                "title_block": { "type": "object" },
+                "notes": { "type": "array", "items": { "type": "string" } }
+            })),
             tool_def("cad_finalize", "Spec-First gated: close task docs, restore prefs, delete .scratch/, write manifest.json, clear active_task, optional shutdown.", &[], json!({ "task_id": tid, "shutdown": { "type": "boolean", "default": false } })),
         ])
     })
@@ -106,6 +125,7 @@ async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<Tool
         "cad_verify" => VerifyParams => tools::cad_verify,
         "cad_render" => RenderParams => tools::cad_render,
         "cad_export" => ExportParams => tools::cad_export,
+        "cad_drawing" => DrawingParams => tools::cad_drawing,
         "cad_finalize" => FinalizeParams => tools::cad_finalize,
     )
 }
@@ -133,7 +153,7 @@ mod tests {
         assert!(handle_jsonrpc_value(&state, json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await.is_none());
 
         let r3 = handle_jsonrpc_value(&state, json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" })).await.unwrap();
-        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 10);
 
         let r4 = handle_jsonrpc_value(&state, json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "cad_run_script", "arguments": { "kind": "part", "script": "print(1)" } } })).await.unwrap();
         assert_eq!(r4["result"]["isError"], true);

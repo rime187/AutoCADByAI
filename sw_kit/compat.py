@@ -40,6 +40,89 @@ TLB_ENUM_BINDINGS: dict[str, tuple[str, int]] = {
     "swViewTransitionIsolate": ("SW_PREF_DBL_VIEW_TRANS_ISOLATE", 88),
     "swDefaultTemplatePart": ("SW_PREF_STR_DEFAULT_TEMPLATE_PART", 8),
     "swDefaultTemplateAssembly": ("SW_PREF_STR_DEFAULT_TEMPLATE_ASSEMBLY", 9),
+    "swDefaultTemplateDrawing": ("SW_PREF_STR_DEFAULT_TEMPLATE_DRAWING", 10),
+    "swFileLocationsBOMTemplates": ("SW_PREF_STR_BOM_TEMPLATES", 22),
+    "swDxfVersion": ("SW_PREF_INT_DXF_VERSION", 0),
+    "swDxfOutputFonts": ("SW_PREF_INT_DXF_OUTPUT_FONTS", 1),
+    "swDxfOutputLineStyles": ("SW_PREF_INT_DXF_OUTPUT_LINESTYLES", 135),
+    "swDxfOutputNoScale": ("SW_PREF_INT_DXF_OUTPUT_NO_SCALE", 136),
+    "swDxfMultiSheetOption": ("SW_PREF_INT_DXF_MULTI_SHEET_OPTION", 253),
+    "swDxfOutputScaleFactor": ("SW_PREF_DBL_DXF_OUTPUT_SCALE_FACTOR", 79),
+    "swDxfMapping": ("SW_PREF_TOGGLE_DXF_MAPPING", 8),
+    "swDXFDontShowMap": ("SW_PREF_TOGGLE_DXF_DONT_SHOW_MAP", 21),
+    "swTiffScreenOrPrintCapture": ("SW_PREF_INT_TIFF_SCREEN_OR_PRINT", 6),
+    "swTiffImageType": ("SW_PREF_INT_TIFF_IMAGE_TYPE", 7),
+    "swTiffPrintDPI": ("SW_PREF_INT_TIFF_PRINT_DPI", 9),
+    "swTiffImageRGB": ("SW_TIFF_IMAGE_RGB", 1),
+    "swTiffPrintScaleToFit": ("SW_PREF_TOGGLE_TIFF_SCALE_TO_FIT", 28),
+    "swTiffPrintAllSheets": ("SW_PREF_TOGGLE_TIFF_ALL_SHEETS", 405),
+    "swTiffPrintUseSheetSize": ("SW_PREF_TOGGLE_TIFF_USE_SHEET_SIZE", 406),
+    "swDimensionTextPrefix": ("SW_DIM_TEXT_PREFIX", 1),
+    "swDxfActiveSheetOnly": ("SW_DXF_ACTIVE_SHEET_ONLY", 0),
+    "swDxfSeparateSheets": ("SW_DXF_SEPARATE_SHEETS", 1),
+    "swDxfMultiSheet": ("SW_DXF_MULTI_SHEET", 2),
+    "swDxfFormat_R2013": ("SW_DXF_FORMAT_R2013", 7),
+    "swExportPdfData": ("SW_EXPORT_PDF_DATA", 1),
+    "swExportData_ExportAllSheets": ("SW_EXPORT_SHEETS_ALL", 1),
+    "swExportData_ExportCurrentSheet": ("SW_EXPORT_SHEETS_CURRENT", 2),
+    "swDrawingProjectionType": ("SW_PREF_INT_DRAWING_PROJECTION_TYPE", 79),
+    "swDrawing1stAngleProjection": ("SW_FIRST_ANGLE_PROJECTION", 1),
+    "swDrawing3rdAngleProjection": ("SW_THIRD_ANGLE_PROJECTION", 2),
+    "swDwgPaperA4size": ("SW_PAPER_A4", 6),
+    "swDwgPaperA4sizeVertical": ("SW_PAPER_A4_VERTICAL", 7),
+    "swDwgPaperA3size": ("SW_PAPER_A3", 8),
+    "swDwgPaperA2size": ("SW_PAPER_A2", 9),
+    "swDwgPaperA1size": ("SW_PAPER_A1", 10),
+    "swDwgPaperA0size": ("SW_PAPER_A0", 11),
+    "swDwgPapersUserDefined": ("SW_PAPER_USER_DEFINED", 12),
+    "swDwgTemplateCustom": ("SW_TEMPLATE_CUSTOM", 12),
+    "swDwgTemplateNone": ("SW_TEMPLATE_NONE", 13),
+    "swWIREFRAME": ("SW_DISPLAY_WIREFRAME", 0),
+    "swHIDDEN_GREYED": ("SW_DISPLAY_HIDDEN_GREYED", 1),
+    "swHIDDEN": ("SW_DISPLAY_HIDDEN", 2),
+    "swSHADED": ("SW_DISPLAY_SHADED", 3),
+    "swSHADED_EDGES": ("SW_DISPLAY_SHADED_EDGES", 7),
+    "swImportModelItemsFromEntireModel": ("SW_IMPORT_ITEMS_ENTIRE_MODEL", 0),
+    "swInsertDimensions": ("SW_INSERT_DIMENSIONS", 8),
+    "swInsertDimensionsMarkedForDrawing": ("SW_INSERT_DIMS_MARKED", 32768),
+    "swInsertDimensionsNotMarkedForDrawing": ("SW_INSERT_DIMS_UNMARKED", 524288),
+    "swInsertholeCallout": ("SW_INSERT_HOLE_CALLOUT", 1048576),
+    "swAutoInsertCenterMarkType_Hole": ("SW_CENTERMARK_HOLE", 1),
+    "swAutoInsertCenterMarkType_Fillets": ("SW_CENTERMARK_FILLETS", 2),
+    "swAutoInsertCenterMarkType_Slots": ("SW_CENTERMARK_SLOTS", 4),
+    "swCenterMark_ShowLinearConnectLines": ("SW_CENTERMARK_LINEAR_LINES", 1),
+    "swCenterMark_ShowCircularConnectLines": ("SW_CENTERMARK_CIRCULAR_LINES", 2),
+    "swBOMConfigurationAnchor_TopLeft": ("SW_BOM_ANCHOR_TOP_LEFT", 1),
+    "swBOMConfigurationAnchor_TopRight": ("SW_BOM_ANCHOR_TOP_RIGHT", 2),
+    "swBOMConfigurationAnchor_BottomLeft": ("SW_BOM_ANCHOR_BOTTOM_LEFT", 3),
+    "swBOMConfigurationAnchor_BottomRight": ("SW_BOM_ANCHOR_BOTTOM_RIGHT", 4),
+    "swBomType_PartsOnly": ("SW_BOM_TYPE_PARTS_ONLY", 1),
+    "swBomType_TopLevelOnly": ("SW_BOM_TYPE_TOP_LEVEL_ONLY", 2),
+    "swBomType_Indented": ("SW_BOM_TYPE_INDENTED", 3),
+    "swIndentedBOMNotSet": ("SW_INDENTED_BOM_NOT_SET", 3),
+    "swTableAnnotation_BillOfMaterials": ("SW_TABLE_TYPE_BOM", 2),
+    "swDetailingBalloonLayout_Square": ("SW_BALLOON_LAYOUT_SQUARE", 1),
+    "swDetailingBalloonLayout_Circle": ("SW_BALLOON_LAYOUT_CIRCLE", 2),
+    "swDetailingBalloonLayout_Top": ("SW_BALLOON_LAYOUT_TOP", 3),
+    "swDetailingBalloonLayout_Bottom": ("SW_BALLOON_LAYOUT_BOTTOM", 4),
+    "swDetailingBalloonLayout_Right": ("SW_BALLOON_LAYOUT_RIGHT", 5),
+    "swDetailingBalloonLayout_Left": ("SW_BALLOON_LAYOUT_LEFT", 6),
+    "swBS_Circular": ("SW_BALLOON_STYLE_CIRCULAR", 1),
+    "swBF_2Chars": ("SW_BALLOON_FIT_2CHARS", 2),
+    "swBalloonTextItemNumber": ("SW_BALLOON_TEXT_ITEM_NUMBER", 1),
+    "swBalloonTextQuantity": ("SW_BALLOON_TEXT_QUANTITY", 2),
+    "swViewEntityType_Edge": ("SW_VIEW_ENTITY_EDGE", 1),
+    "swViewEntityType_Vertex": ("SW_VIEW_ENTITY_VERTEX", 2),
+    "swViewEntityType_Face": ("SW_VIEW_ENTITY_FACE", 3),
+    "swViewEntityType_SilhouetteEdge": ("SW_VIEW_ENTITY_SILHOUETTE_EDGE", 4),
+    "swCreateSectionView_NotAligned": ("SW_SECTION_NOT_ALIGNED", 1),
+    "swCreateSectionView_OffsetSection": ("SW_SECTION_OFFSET", 2),
+    "swCreateSectionView_ChangeDirection": ("SW_SECTION_CHANGE_DIR", 4),
+    "swCreateSectionView_ScaleWithModel": ("SW_SECTION_SCALE_WITH_MODEL", 8),
+    "swNO_LEADER": ("SW_LEADER_NONE", 0),
+    "swSTRAIGHT": ("SW_LEADER_STRAIGHT", 1),
+    "swBENT": ("SW_LEADER_BENT", 2),
+    "swTextJustificationLeft": ("SW_TEXT_JUSTIFY_LEFT", 1),
     "swEndCondBlind": ("SW_END_COND_BLIND", 0),
     "swEndCondThroughAll": ("SW_END_COND_THROUGH_ALL", 1),
     "swEndCondMidPlane": ("SW_END_COND_MID_PLANE", 6),
@@ -254,52 +337,189 @@ def apply_tlb_enums(com_safe_mod: Any, sw_dir: str | Path | None) -> int:
             applied += 1
     if applied:
         com_safe_mod.SW_SAVE_OPT_SILENT_COPY = int(com_safe_mod.SW_SAVE_OPT_SILENT) | int(com_safe_mod.SW_SAVE_OPT_COPY)
+        com_safe_mod.SW_PREF_INT_DXF_OUTPUT_1TO1_SCALE = int(com_safe_mod.SW_PREF_INT_DXF_OUTPUT_NO_SCALE)
     return applied
 
 
 def read_registry_templates(year: int | None) -> dict[str, str | None]:
-    """Read default Part/Assembly template paths from HKCU SOLIDWORKS <year> Document Templates."""
-    out: dict[str, str | None] = {"part_template": None, "assembly_template": None}
+    """Read default Part/Assembly/Drawing template paths from HKCU SOLIDWORKS <year> Document Templates."""
+    out: dict[str, str | None] = {"part_template": None, "assembly_template": None, "drawing_template": None}
     if year is None: return out
     with suppress(Exception):
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"Software\SolidWorks\SOLIDWORKS {int(year)}\Document Templates") as k:
-            for names, key in ((("Default Part template",), "part_template"), (("Default Assy template", "Default Assembly template"), "assembly_template")):
+            for names, key in (
+                (("Default Part template",), "part_template"),
+                (("Default Assy template", "Default Assembly template"), "assembly_template"),
+                (("Default Drawing template", "Default Draw template"), "drawing_template"),
+            ):
                 for rn in names:
                     with suppress(OSError):
                         if (val := str(winreg.QueryValueEx(k, rn)[0]).strip()): out[key] = val; break
     return out
 
 
-def resolve_default_template(sw_app: Any, kind: str, year: int | None = None, sw_dir: str | Path | None = None) -> str:
-    """Resolve a valid .prtdot / .asmdot template across SolidWorks 2021-2026 even on fresh installs."""
+def _sw_year_and_dirs(sw_app: Any, year: int | None = None, sw_dir: str | Path | None = None) -> tuple[int | None, list[Path], list[Path]]:
     from . import com_safe
-    is_part = kind.lower() == "part"
-    pref_key = com_safe.SW_PREF_STR_DEFAULT_TEMPLATE_PART if is_part else com_safe.SW_PREF_STR_DEFAULT_TEMPLATE_ASSEMBLY
-    ext = ".prtdot" if is_part else ".asmdot"
-    pref_tpl = ""
-    with suppress(Exception):
-        pref_tpl = str(com_safe.call_method(sw_app, "GetUserPreferenceStringValue", pref_key) or "").strip()
-    if pref_tpl and os.path.isfile(pref_tpl):
-        return pref_tpl
-    if year is None:
+    if year is None and sw_app is not None:
         with suppress(Exception):
             if (parsed := parse_revision_number(com_safe.get_val(sw_app, "RevisionNumber"))): year = parsed[3]
-    reg_tpls = read_registry_templates(year)
-    if (rt := reg_tpls["part_template" if is_part else "assembly_template"]) and os.path.isfile(rt):
-        return rt
-    roots: list[Path] = []
     prog_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
-    for yr in ([year] if year else []) + list(reversed(SUPPORTED_YEARS)):
-        roots.append(prog_data / "SOLIDWORKS" / f"SOLIDWORKS {yr}" / "templates")
-    if sw_dir: roots.append(Path(sw_dir) / "lang")
-    with suppress(Exception):
-        exe = Path(str(com_safe.get_val(sw_app, "GetExecutablePath")))
-        roots.append((exe.parent if exe.suffix.lower() == ".exe" else exe) / "lang")
-    for root in roots:
-        if root.is_dir():
-            hits = sorted(root.rglob(f"*{ext}"))
-            if hits: return str(hits[0])
+    yrs = ([year] if year else []) + [y for y in reversed(SUPPORTED_YEARS) if y != year]
+    tpl_roots: list[Path] = []
+    lang_roots: list[Path] = []
+    for pd_sub in ("SOLIDWORKS", "SolidWorks"):
+        for yr in yrs:
+            base = prog_data / pd_sub / f"SOLIDWORKS {yr}"
+            tpl_roots.append(base / "templates")
+            lang_roots.append(base / "lang")
+    if sw_dir:
+        lang_roots.append(Path(sw_dir) / "lang")
+    if sw_app is not None:
+        with suppress(Exception):
+            exe = Path(str(com_safe.get_val(sw_app, "GetExecutablePath")))
+            lang_roots.append((exe.parent if exe.suffix.lower() == ".exe" else exe) / "lang")
+    for inst in discover_installations():
+        if inst.get("dir"):
+            lang_roots.append(Path(inst["dir"]) / "lang")
+
+    def _dedup(paths: list[Path]) -> list[Path]:
+        seen: set[str] = set()
+        out: list[Path] = []
+        for p in paths:
+            if p.is_dir():
+                k = os.path.normcase(str(p.resolve()))
+                if k not in seen: seen.add(k); out.append(p)
+        return out
+
+    return year, _dedup(tpl_roots), _dedup(lang_roots)
+
+
+def resolve_default_template(sw_app: Any, kind: str, year: int | None = None, sw_dir: str | Path | None = None) -> str:
+    """Resolve a valid .prtdot / .asmdot / .drwdot template across SolidWorks 2021-2026 even on fresh installs."""
+    from . import com_safe
+    k_low = kind.strip().lower()
+    if k_low == "part":
+        pref_key, ext, reg_key = com_safe.SW_PREF_STR_DEFAULT_TEMPLATE_PART, ".prtdot", "part_template"
+    elif k_low in ("assembly", "asm"):
+        pref_key, ext, reg_key = com_safe.SW_PREF_STR_DEFAULT_TEMPLATE_ASSEMBLY, ".asmdot", "assembly_template"
+    elif k_low in ("drawing", "drw"):
+        pref_key, ext, reg_key = com_safe.SW_PREF_STR_DEFAULT_TEMPLATE_DRAWING, ".drwdot", "drawing_template"
+    else:
+        raise ValueError(f"Unsupported template kind {kind!r}; expected 'part', 'assembly', or 'drawing'")
+    pref_tpl = ""
+    if sw_app is not None:
+        with suppress(Exception):
+            pref_tpl = str(com_safe.call_method(sw_app, "GetUserPreferenceStringValue", pref_key) or "").strip()
+    if pref_tpl and os.path.isfile(pref_tpl):
+        return pref_tpl
+    year, tpl_roots, lang_roots = _sw_year_and_dirs(sw_app, year=year, sw_dir=sw_dir)
+    reg_tpls = read_registry_templates(year)
+    if (rt := reg_tpls.get(reg_key)) and os.path.isfile(rt):
+        return rt
+    for root in (*tpl_roots, *lang_roots):
+        hits = sorted(root.rglob(f"*{ext}"))
+        if hits: return str(hits[0])
     if pref_tpl:
         return pref_tpl
     raise RuntimeError(f"Could not locate a valid SolidWorks {kind} template (*{ext}) for SW {year or '2021-2026'}")
+
+
+def _iter_lang_dirs(lang_roots: list[Path], prefer_zh: bool) -> list[Path]:
+    pref_order = ("chinese-simplified", "english") if prefer_zh else ("english", "chinese-simplified")
+    ordered: list[Path] = []
+    seen: set[str] = set()
+    for target in (*pref_order, None):
+        for lr in lang_roots:
+            for sub in sorted(lr.iterdir()):
+                if not sub.is_dir(): continue
+                if target is not None and sub.name.lower() != target: continue
+                k = os.path.normcase(str(sub.resolve()))
+                if k not in seen: seen.add(k); ordered.append(sub)
+    return ordered
+
+
+def resolve_drawing_template_and_format(
+    sw_app: Any,
+    sheet_size: str = "A3",
+    standard: str = "gb",
+    custom_template: str | Path | None = None,
+    year: int | None = None,
+    sw_dir: str | Path | None = None,
+) -> tuple[str, str | None]:
+    """Resolve (.drwdot template, .slddrt sheet format) matching requested sheet size (A4..A0) and standard (gb/iso/ansi)."""
+    sz = str(sheet_size or "A3").strip().upper()
+    if sz == "AUTO" or sz not in ("A4", "A3", "A2", "A1", "A0"): sz = "A3"
+    sz_low = sz.lower()
+    std = str(standard or "gb").strip().lower()
+    if custom_template:
+        cp = Path(custom_template).resolve()
+        if not cp.is_file(): raise FileNotFoundError(f"Custom drawing template/format not found: {cp}")
+        if cp.suffix.lower() == ".drwdot": return str(cp), None
+        if cp.suffix.lower() == ".slddrt":
+            return resolve_default_template(sw_app, "drawing", year=year, sw_dir=sw_dir), str(cp)
+        raise ValueError(f"Custom drawing template must end with .drwdot or .slddrt, got {cp.name!r}")
+
+    year, tpl_roots, lang_roots = _sw_year_and_dirs(sw_app, year=year, sw_dir=sw_dir)
+    drwdot: str | None = None
+    for root in tpl_roots:
+        for cand_name in (f"{std}_{sz_low}.drwdot", f"gb_{sz_low}.drwdot" if std == "gb" else ""):
+            if cand_name and (cand := root / cand_name).is_file():
+                drwdot = str(cand.resolve()); break
+        if drwdot: break
+    if not drwdot:
+        drwdot = resolve_default_template(sw_app, "drawing", year=year, sw_dir=sw_dir)
+
+    std_cands = {
+        "gb": (f"{sz_low} - gb.slddrt", f"gb_{sz_low}.slddrt", f"{sz_low} - iso.slddrt", f"{sz_low} - din.slddrt", f"{sz_low} - landscape.slddrt"),
+        "iso": (f"{sz_low} - iso.slddrt", f"{sz_low} - din.slddrt", f"{sz_low} - gb.slddrt", f"{sz_low} - landscape.slddrt"),
+        "ansi": (f"{sz_low} - ansi.slddrt", f"{sz_low} - landscape.slddrt", f"{sz_low} - iso.slddrt", f"{sz_low} - din.slddrt"),
+    }.get(std, (f"{sz_low} - gb.slddrt", f"{sz_low} - iso.slddrt", f"{sz_low} - landscape.slddrt"))
+
+    lang_dirs = _iter_lang_dirs(lang_roots, prefer_zh=(std == "gb"))
+    slddrt: str | None = None
+    for cand_name in std_cands:
+        for ldir in lang_dirs:
+            sf = ldir / "sheetformat" / cand_name
+            if sf.is_file():
+                slddrt = str(sf.resolve()); break
+        if slddrt: break
+    if not slddrt:
+        for ldir in lang_dirs:
+            sf_dir = ldir / "sheetformat"
+            if sf_dir.is_dir():
+                hits = [p for p in sorted(sf_dir.glob(f"{sz_low}*.slddrt")) if "port" not in p.stem.lower() and not p.stem.lower().startswith(f"{sz_low}p")]
+                if hits: slddrt = str(hits[0].resolve()); break
+    return drwdot, slddrt
+
+
+def resolve_bom_template(
+    sw_app: Any,
+    standard: str = "gb",
+    year: int | None = None,
+    sw_dir: str | Path | None = None,
+) -> str:
+    """Resolve a SolidWorks .sldbomtbt BOM table template (preferring gb-bom-material.sldbomtbt for GB)."""
+    from . import com_safe
+    std = str(standard or "gb").strip().lower()
+    cand_names = (
+        ("gb-bom-material.sldbomtbt", "bom-standard.sldbomtbt", "bom-material.sldbomtbt")
+        if std == "gb"
+        else ("bom-standard.sldbomtbt", "bom-material.sldbomtbt", "gb-bom-material.sldbomtbt")
+    )
+    search_dirs: list[Path] = []
+    if sw_app is not None:
+        with suppress(Exception):
+            raw = str(com_safe.call_method(sw_app, "GetUserPreferenceStringValue", com_safe.SW_PREF_STR_BOM_TEMPLATES) or "")
+            for part_dir in raw.split(";"):
+                if (s := part_dir.strip()) and (p := Path(s)).is_dir(): search_dirs.append(p)
+    _, _, lang_roots = _sw_year_and_dirs(sw_app, year=year, sw_dir=sw_dir)
+    search_dirs.extend(_iter_lang_dirs(lang_roots, prefer_zh=(std == "gb")))
+    for cname in cand_names:
+        for sdir in search_dirs:
+            cand = sdir / cname
+            if cand.is_file(): return str(cand.resolve())
+    for sdir in search_dirs:
+        hits = sorted(sdir.glob("*.sldbomtbt"))
+        if hits: return str(hits[0].resolve())
+    raise RuntimeError(f"Could not locate a SolidWorks BOM template (*.sldbomtbt) for standard={std!r}")

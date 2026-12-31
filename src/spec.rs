@@ -23,12 +23,43 @@ pub struct HoleExpected { pub center_mm: [f64; 3], pub axis: String, pub diamete
 pub struct SpecPartExpected { pub body_count: usize, pub volume_mm3: VolumeExpected, pub bbox_mm: BboxExpected, #[serde(default)] pub holes: Vec<HoleExpected> }
 #[derive(Debug, Clone, Deserialize)]
 pub struct SpecPart { pub id: String, pub expected: SpecPartExpected }
+fn default_min_dimensions() -> usize { 1 }
+fn default_drawing_formats() -> Vec<String> {
+    vec!["slddrw".into(), "pdf".into(), "dxf".into(), "png".into()]
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SpecAssemblyExpected { pub component_count: usize, #[serde(default)] pub max_interferences: usize, pub bbox_mm: BboxExpected }
 #[derive(Debug, Clone, Deserialize)]
 pub struct SpecAssembly { pub id: String, pub expected: SpecAssemblyExpected }
 #[derive(Debug, Clone, Deserialize)]
-pub struct SpecDoc { pub meta: SpecMeta, pub parts: Vec<SpecPart>, #[serde(default)] pub assemblies: Vec<SpecAssembly> }
+pub struct SpecDrawingExpected {
+    pub min_views: usize,
+    #[serde(default = "default_min_dimensions")]
+    pub min_dimensions: usize,
+    #[serde(default)]
+    pub require_bom: bool,
+    #[serde(default)]
+    pub min_balloons: usize,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpecDrawing {
+    pub id: String,
+    pub target_id: String,
+    pub target_kind: String,
+    #[serde(default = "default_drawing_formats")]
+    pub formats: Vec<String>,
+    pub expected: SpecDrawingExpected,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpecDoc {
+    pub meta: SpecMeta,
+    pub parts: Vec<SpecPart>,
+    #[serde(default)]
+    pub assemblies: Vec<SpecAssembly>,
+    #[serde(default)]
+    pub drawings: Vec<SpecDrawing>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SpecGateError {
@@ -61,6 +92,7 @@ pub struct SpecInitResult {
     pub spec_path: String,
     pub part_ids: Vec<String>,
     pub assembly_ids: Vec<String>,
+    pub drawing_ids: Vec<String>,
     pub path_check: PathCheckReport,
 }
 
@@ -170,14 +202,17 @@ impl SpecManager {
         let task_id = spec_doc.meta.task_id.clone();
         let part_ids: Vec<String> = spec_doc.parts.iter().map(|p| p.id.clone()).collect();
         let assembly_ids: Vec<String> = spec_doc.assemblies.iter().map(|a| a.id.clone()).collect();
+        let drawing_ids: Vec<String> = spec_doc.drawings.iter().map(|d| d.id.clone()).collect();
         for (lbl, id) in std::iter::once(("meta.task_id", task_id.as_str()))
             .chain(part_ids.iter().map(|s| ("part.id", s.as_str())))
             .chain(assembly_ids.iter().map(|s| ("assembly.id", s.as_str())))
+            .chain(drawing_ids.iter().map(|s| ("drawing.id", s.as_str())))
         {
             validate_safe_id(id, lbl).map_err(gate_map(format!("Invalid {lbl}")))?;
         }
+        validate_drawing_targets(&spec_doc, &part_ids, &assembly_ids)?;
 
-        let path_check = check_spec_model_paths(&self.repo_root, &self.config, &task_id, &part_ids, &assembly_ids)
+        let path_check = check_spec_model_paths(&self.repo_root, &self.config, &task_id, &part_ids, &assembly_ids, &drawing_ids)
             .map_err(gate_map("GBK MAX_PATH check failed"))?;
         if path_check.status == PathLengthStatus::Fail {
             return Err(SpecGateError::blocked(
@@ -187,7 +222,7 @@ impl SpecManager {
         }
 
         let task_dir = self.task_dir(&task_id);
-        for sub in ["models", "exports", "checks", "images", ".scratch"] {
+        for sub in ["models", "drawings", "exports", "checks", "images", ".scratch"] {
             std::fs::create_dir_all(task_dir.join(sub)).map_err(gate_map("Failed to create task directory"))?;
         }
         let spec_path = task_dir.join("spec.json");
@@ -198,7 +233,7 @@ impl SpecManager {
 
         Ok(SpecInitResult {
             task_id, task_dir: task_dir.display().to_string(), spec_path: spec_path.display().to_string(),
-            part_ids, assembly_ids, path_check,
+            part_ids, assembly_ids, drawing_ids, path_check,
         })
     }
 
@@ -221,6 +256,9 @@ impl SpecManager {
         if spec_doc.meta.task_id != task_id {
             return Err(SpecGateError::blocked(format!("spec.meta.task_id '{}' != '{task_id}'", spec_doc.meta.task_id), vec![]));
         }
+        let pids: Vec<String> = spec_doc.parts.iter().map(|p| p.id.clone()).collect();
+        let aids: Vec<String> = spec_doc.assemblies.iter().map(|a| a.id.clone()).collect();
+        validate_drawing_targets(&spec_doc, &pids, &aids)?;
         self.cache_spec(&spec_path, &spec_doc);
         Ok((task_id, task_dir, spec_path, spec_doc))
     }
@@ -258,6 +296,34 @@ impl SpecManager {
     }
 }
 
+fn validate_drawing_targets(spec_doc: &SpecDoc, part_ids: &[String], assembly_ids: &[String]) -> Result<(), SpecGateError> {
+    for d in &spec_doc.drawings {
+        validate_safe_id(&d.target_id, "drawing.target_id").map_err(gate_map("Invalid drawing.target_id"))?;
+        match d.target_kind.as_str() {
+            "part" if !part_ids.iter().any(|p| p == &d.target_id) => {
+                return Err(SpecGateError::blocked(
+                    format!("Drawing '{}' target_id '{}' does not match any declared part.id", d.id, d.target_id),
+                    vec![format!("Available part_ids: {}", part_ids.join(", "))],
+                ));
+            }
+            "assembly" if !assembly_ids.iter().any(|a| a == &d.target_id) => {
+                return Err(SpecGateError::blocked(
+                    format!("Drawing '{}' target_id '{}' does not match any declared assembly.id", d.id, d.target_id),
+                    vec![format!("Available assembly_ids: {}", assembly_ids.join(", "))],
+                ));
+            }
+            "part" | "assembly" => {}
+            other => {
+                return Err(SpecGateError::blocked(
+                    format!("Drawing '{}' has unsupported target_kind '{other}'", d.id),
+                    vec!["Expected 'part' or 'assembly'".into()],
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_active_task_file(repo_root: &Path) -> Option<String> {
     let s = std::fs::read_to_string(cad_state_dir(repo_root).join("active_task.txt")).ok()?;
     let t = s.trim();
@@ -278,62 +344,7 @@ pub(crate) mod test_fixtures {
     use serde_json::{json, Value};
 
     pub fn embedded_schema() -> Value {
-        json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object", "additionalProperties": false, "required": ["meta", "parameters", "parts"],
-            "properties": {
-                "meta": {
-                    "type": "object", "required": ["task_id", "name", "units", "description"],
-                    "properties": {
-                        "task_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
-                        "name": { "type": "string", "minLength": 1 },
-                        "units": { "type": "string", "const": "mm" },
-                        "description": { "type": "string", "minLength": 1 },
-                        "schema_version": { "type": "string" }
-                    }
-                },
-                "parameters": {
-                    "type": "object", "minProperties": 1,
-                    "additionalProperties": {
-                        "type": "object", "required": ["value", "unit", "purpose"],
-                        "properties": {
-                            "value": { "type": "number" }, "unit": { "type": "string" },
-                            "purpose": { "type": "string", "minLength": 1 }, "formula": { "type": "string" }
-                        }
-                    }
-                },
-                "parts": {
-                    "type": "array", "minItems": 1,
-                    "items": {
-                        "type": "object", "required": ["id", "name", "material", "expected"],
-                        "properties": {
-                            "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$" },
-                            "name": { "type": "string", "minLength": 1 }, "material": { "type": "string", "minLength": 1 }, "description": { "type": "string" },
-                            "expected": {
-                                "type": "object", "required": ["body_count", "volume_mm3", "bbox_mm"],
-                                "properties": {
-                                    "body_count": { "type": "integer", "minimum": 1 },
-                                    "volume_mm3": { "type": "object", "required": ["target", "tol_pct"], "properties": { "target": { "type": "number", "exclusiveMinimum": 0 }, "tol_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 10 } } },
-                                    "bbox_mm": { "type": "object", "required": ["x", "y", "z", "tol_mm"], "properties": { "x": { "type": "number", "exclusiveMinimum": 0 }, "y": { "type": "number", "exclusiveMinimum": 0 }, "z": { "type": "number", "exclusiveMinimum": 0 }, "tol_mm": { "type": "number", "exclusiveMinimum": 0 } } },
-                                    "holes": { "type": "array", "items": { "type": "object", "required": ["center_mm", "axis", "diameter_mm", "tol_mm"], "properties": { "center_mm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }, "axis": { "type": "string", "enum": ["X", "Y", "Z"] }, "diameter_mm": { "type": "number", "exclusiveMinimum": 0 }, "tol_mm": { "type": "number", "exclusiveMinimum": 0 }, "through": { "type": "boolean" } } } }
-                                }
-                            }
-                        }
-                    }
-                },
-                "assemblies": {
-                    "type": "array",
-                    "items": {
-                        "type": "object", "required": ["id", "name", "components", "expected"],
-                        "properties": {
-                            "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$" },
-                            "name": { "type": "string", "minLength": 1 }, "components": { "type": "array", "minItems": 1 }, "mates_summary": { "type": "string" },
-                            "expected": { "type": "object", "required": ["component_count", "max_interferences", "bbox_mm"], "properties": { "component_count": { "type": "integer", "minimum": 1 }, "max_interferences": { "type": "integer", "minimum": 0 }, "bbox_mm": { "type": "object", "required": ["x", "y", "z", "tol_mm"], "properties": { "x": { "type": "number", "exclusiveMinimum": 0 }, "y": { "type": "number", "exclusiveMinimum": 0 }, "z": { "type": "number", "exclusiveMinimum": 0 }, "tol_mm": { "type": "number", "exclusiveMinimum": 0 } } } } }
-                        }
-                    }
-                }
-            }
-        })
+        serde_json::from_str(include_str!("../spec.schema.json")).expect("valid spec.schema.json")
     }
 
     pub fn valid_spec(task_id: &str) -> Value {
@@ -378,11 +389,38 @@ mod tests {
 
         let init = mgr.init_spec(SpecInput::Json(test_fixtures::valid_spec("unit_demo"))).unwrap();
         assert_eq!(init.task_id, "unit_demo");
-        assert!(tmp.join("runs/unit_demo/models").is_dir() && tmp.join("runs/unit_demo/.scratch").is_dir() && tmp.join("runs/unit_demo/spec.json").is_file());
+        assert!(
+            tmp.join("runs/unit_demo/models").is_dir()
+                && tmp.join("runs/unit_demo/drawings").is_dir()
+                && tmp.join("runs/unit_demo/.scratch").is_dir()
+                && tmp.join("runs/unit_demo/spec.json").is_file()
+        );
 
-        assert_eq!(mgr.enforce_gate(None).unwrap().0, "unit_demo");
-        assert_eq!(mgr.enforce_gate(None).unwrap().3.parts.len(), 1);
-        mgr.clear_active_task_if_matches("unit_demo").unwrap();
+        let mut bad_drw = test_fixtures::valid_spec("bad_drw_target");
+        bad_drw["drawings"] = json!([{
+            "id": "missing_drw",
+            "target_id": "nonexistent_part",
+            "target_kind": "part",
+            "expected": { "min_views": 3 }
+        }]);
+        assert_eq!(mgr.init_spec(SpecInput::Json(bad_drw)).unwrap_err().error_code, "SPEC_GATE_BLOCKED");
+
+        let mut ok_drw = test_fixtures::valid_spec("ok_drw_task");
+        ok_drw["drawings"] = json!([{
+            "id": "bracket",
+            "target_id": "bracket",
+            "target_kind": "part",
+            "sheet_size": "A3",
+            "formats": ["slddrw", "pdf", "dxf", "png"],
+            "expected": { "min_views": 3, "min_dimensions": 2 }
+        }]);
+        let drw_init = mgr.init_spec(SpecInput::Json(ok_drw)).unwrap();
+        assert_eq!(drw_init.drawing_ids, vec!["bracket"]);
+        assert!(drw_init.path_check.checked_paths.iter().any(|c| c.path.ends_with("bracket.SLDDRW")));
+
+        assert_eq!(mgr.enforce_gate(Some("unit_demo")).unwrap().0, "unit_demo");
+        assert_eq!(mgr.enforce_gate(Some("unit_demo")).unwrap().3.parts.len(), 1);
+        mgr.clear_active_task_if_matches("ok_drw_task").unwrap();
         assert!(mgr.enforce_gate(None).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sworks-mcp.local/spec.schema.json",
   "title": "SolidWorks CAD Specification",
-  "description": "Strong-contract parameter, part, and assembly verification specification for sworks-mcp (SolidWorks 2021-2026).",
+  "description": "Strong-contract parameter, part, assembly, and 2D drawing verification specification for sworks-mcp (SolidWorks 2021-2026).",
   "type": "object",
   "additionalProperties": false,
   "required": ["meta", "parameters", "parts"],
@@ -213,6 +213,69 @@
               },
               "bbox_mm": {
                 "$ref": "#/$defs/bboxSpec"
+              }
+            }
+          }
+        }
+      }
+    },
+    "drawings": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "target_id", "target_kind", "expected"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$",
+            "description": "File stem for <id>.SLDDRW."
+          },
+          "target_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$",
+            "description": "Target part or assembly id declared in this spec."
+          },
+          "target_kind": {
+            "type": "string",
+            "enum": ["part", "assembly"]
+          },
+          "sheet_size": {
+            "type": "string",
+            "enum": ["auto", "A4", "A3", "A2", "A1", "A0"],
+            "default": "auto"
+          },
+          "formats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["slddrw", "pdf", "dxf", "dwg", "png"]
+            },
+            "default": ["slddrw", "pdf", "dxf", "png"]
+          },
+          "expected": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["min_views"],
+            "properties": {
+              "min_views": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "min_dimensions": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 1
+              },
+              "require_bom": {
+                "type": "boolean",
+                "default": false
+              },
+              "min_balloons": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0
               }
             }
           }

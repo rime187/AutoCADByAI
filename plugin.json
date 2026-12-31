@@ -2,10 +2,11 @@
   "name": "sworks-mcp",
   "displayName": "SolidWorks MCP",
   "version": "0.1.0",
-  "description": "Spec-First Rust MCP server and Python sw_kit runtime for AI-driven 3D mechanical modeling, assembly, verification, rendering, and AP214 STEP export on SolidWorks 2021-2026.",
+  "description": "Spec-First Rust MCP server and Python sw_kit runtime for AI-driven 3D mechanical modeling, assembly, verification, rendering, GB/ISO/ANSI 2D engineering drawings (BOM, 1:1 DXF, PDF packs, STEP-to-2D), and AP214 STEP export on SolidWorks 2021-2026.",
   "suggestedPrompts": [
-    "Design and verify the bracket and stepped shaft demo assembly from tests/demo_spec.json.",
-    "Plan a parametric 3D mounting bracket spec.json, initialize it with cad_spec_init, model it in SolidWorks, verify geometry, render views, and export AP214 STEP.",
+    "Design and verify the bracket and stepped shaft demo assembly from tests/demo_spec.json, then generate a full GB 2D engineering drawing pack (pack=true) with BOM, AutoBalloon, 1:1 DXF, and merged PDF.",
+    "Plan a parametric 3D mounting bracket spec.json, initialize it with cad_spec_init, model it in SolidWorks, verify geometry, render views, generate its GB 2D drawing, and export AP214 STEP.",
+    "Convert an existing .SLDPRT, .SLDASM, or .STEP file directly into a GB 2D engineering drawing (.SLDDRW + PDF + 1:1 DXF + PNG preview) using cad_drawing.",
     "Run cad_doctor to check installed SolidWorks 2021-2026 versions, Python pywin32, Wintun adapter status, and GBK MAX_PATH limits."
   ]
 }

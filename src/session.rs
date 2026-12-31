@@ -117,7 +117,9 @@ pub fn fast_offline_session_response(repo_root: &Path, sw_exe: &Path, action: &s
     let cad = cad_state_dir(repo_root);
     let prefs_ok = !cad.join("sw_pref_orig.txt").is_file()
         && !cad.join("sw_export_prefs_orig.json").is_file()
-        && !cad.join("sw_anim_prefs_orig.json").is_file();
+        && !cad.join("sw_anim_prefs_orig.json").is_file()
+        && !cad.join("sw_dxf_prefs_orig.json").is_file()
+        && !cad.join("sw_img_prefs_orig.json").is_file();
     let msg = match read_pid_record(&cad) {
         None => if action == "status" { "No dedicated SolidWorks session recorded".into() }
                 else { "No dedicated SolidWorks session to shut down".into() },
@@ -164,6 +166,8 @@ mod tests {
         let r2 = fast_offline_session_response(&tmp, sw_exe, "shutdown").unwrap();
         assert_eq!(r2["running"], false);
         assert!(!cad.join("sw_pid.txt").exists());
+        std::fs::write(cad.join("sw_img_prefs_orig.json"), "{}").unwrap();
+        assert_eq!(fast_offline_session_response(&tmp, sw_exe, "status").unwrap()["prefs_restored"], false);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
