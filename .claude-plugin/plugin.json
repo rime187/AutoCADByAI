@@ -1,6 +1,6 @@
 {
   "name": "sworks-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Spec-First Rust MCP server and Python sw_kit runtime for SolidWorks 2021-2026: 10 MCP tools and 4 skills for 3D modeling, assembly, geometry/interference verification, rendering, GB/ISO/ANSI 2D engineering drawings (BOM, AutoBalloon, 1:1 DXF/DWG, multi-page PDF packs, STEP-to-2D), and AP214 STEP/STL export.",
   "author": {
     "name": "rime187"

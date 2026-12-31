@@ -346,7 +346,7 @@ pub fn tool_definitions() -> &'static Value {
             tool_def(
                 "cad_doctor",
                 "Diagnose SolidWorks & Host Environment",
-                "Diagnose SolidWorks 2021-2026 registry/filesystem discovery, Python/pywin32 availability, drawing templates, VPN/TUN adapter risks, and Win32 ANSI/GBK MAX_PATH (<260 bytes); use cad_session(action=\"status\") instead for a fast session-only poll without Python diagnostics. Open preflight tool requiring no prior cad_spec_init; call first before starting a session or troubleshooting COM/path failures. Read-only and lock-free: never spawns SolidWorks, acquires .cad/sw.lock, or writes files. Returns {ok, active_task, rust_checks, path_check, python_doctor, error} (PYTHON_MISSING, RUNNER_ERROR).",
+                "Audit SolidWorks 2021-2026 discovery, Python/pywin32, templates, VPN/TUN adapter risks, and Win32 ANSI/GBK MAX_PATH (<260 bytes). Open preflight tool (no cad_spec_init needed); use cad_session(action='status') instead for a fast session-only poll.\nParams: omit task_id to check .cad/active_task.txt spec paths (falling back to baseline workspace paths if unset), or pass task_id to audit a specific runs/<task_id>/spec.json.\nRead-only and lock-free: never spawns SolidWorks, acquires .cad/sw.lock, or writes files. Returns {ok, active_task, rust_checks, path_check, python_doctor, error} (PYTHON_MISSING, RUNNER_ERROR).",
                 tool_annotations("Diagnose SolidWorks & Host Environment", true, false, true),
                 &[],
                 json!({ "task_id": tid })
@@ -354,7 +354,7 @@ pub fn tool_definitions() -> &'static Value {
             tool_def(
                 "cad_session",
                 "Manage Dedicated SolidWorks Session",
-                "Manage the dedicated SolidWorks 2021-2026 COM process (start, status, recycle, shutdown), unlike cad_doctor (host audit) or cad_finalize (task cleanup). Open lifecycle tool requiring no cad_spec_init; use status to poll RAM/ROT state or recycle on high memory, not before every tool call (modeling tools auto-attach). Acquires .cad/sw.lock (except offline status), tracks .cad/sw_pid.txt (PID + creation_time), and restores .cad/sw_*_orig* preferences on recycle/shutdown without touching user SolidWorks windows. Returns {ok, action, data: {running, owned, pid, memory_gb, prefs_restored}, warnings} (INVALID_PARAMS, LOCK_ERROR, RUNNER_ERROR).",
+                "Control the dedicated SolidWorks 2021-2026 COM process; use cad_doctor for host checks or cad_finalize for task cleanup. Open tool (no cad_spec_init needed; modeling tools auto-attach on demand).\nParams: action='status' polls health/RAM without .cad/sw.lock when offline; 'start' launches or attaches via ROT; 'recycle' restarts a high-RAM process and restores prefs; 'shutdown' quits the owned process and restores prefs.\nIsolates strictly by .cad/sw_pid.txt (PID + creation_time) under .cad/sw.lock, never touching user SolidWorks windows. Returns {ok, action, data: {running, owned, pid, memory_gb, prefs_restored}, warnings} (INVALID_PARAMS, LOCK_ERROR, RUNNER_ERROR).",
                 tool_annotations("Manage Dedicated SolidWorks Session", false, false, false),
                 &["action"],
                 json!({
@@ -368,7 +368,7 @@ pub fn tool_definitions() -> &'static Value {
             tool_def(
                 "cad_spec_init",
                 "Initialize & Validate CAD Specification",
-                "Validate a CAD specification against spec.schema.json (Draft 2020-12) and initialize runs/<task_id>/ to unlock Spec-First tools (cad_run_script, cad_verify, cad_render, 3D cad_export, cad_finalize). Call first before any 3D modeling; skip only for standalone Spec-free cad_drawing, .SLDDRW cad_export, or cad_inspect on existing files. Checks ANSI/GBK MAX_PATH (<260 bytes), atomically writes runs/<task_id>/spec.json and .cad/active_task.txt, and creates models/, drawings/, exports/, checks/, images/, and .scratch/ without launching SolidWorks. Returns {ok, task_id, task_dir, spec_path, part_ids, assembly_ids, drawing_ids, path_check} (SPEC_GATE_BLOCKED, INVALID_PARAMS).",
+                "Validate a CAD contract against spec.schema.json (Draft 2020-12) and initialize runs/<task_id>/ to unlock Spec-First 3D tools; skip only for standalone cad_drawing, .SLDDRW cad_export, or cad_inspect.\nParams: spec accepts an inline JSON object, a spec.json file path, or a JSON string; meta.units must be 'mm' and drawings[].target_id must match declared parts[] or assemblies[]. Re-running updates spec.json and switches .cad/active_task.txt.\nEnforces GBK MAX_PATH (<260 bytes) and creates models/, drawings/, exports/, checks/, images/, and .scratch/ without launching SolidWorks. Returns {ok, task_id, task_dir, spec_path, part_ids, assembly_ids, drawing_ids, path_check} (SPEC_GATE_BLOCKED, INVALID_PARAMS).",
                 tool_annotations("Initialize & Validate CAD Specification", false, false, true),
                 &["spec"],
                 json!({
@@ -388,7 +388,7 @@ pub fn tool_definitions() -> &'static Value {
             tool_def(
                 "cad_run_script",
                 "Execute Parametric sw_kit Modeling Script",
-                "Execute a custom Python sw_kit builder script (part, assembly, or drawing) to create or modify .SLDPRT, .SLDASM, or .SLDDRW files; prefer cad_drawing for standard automated 2D sheets and use kind=\"drawing\" only for custom DrawingBuilder layouts. Spec-First gated: requires cad_spec_init first (SPEC_GATE_BLOCKED otherwise). Acquires .cad/sw.lock, attaches to the dedicated SolidWorks instance via ROT, runs the script under runs/<task_id>/.scratch/ with hard timeout termination, deletes the temp script on success, and retains .scratch/last_failed.py on error. Returns {ok, task_id, kind, data, warnings} or {error, stderr, last_failed_script} (SPEC_GATE_BLOCKED, INVALID_PARAMS, LOCK_ERROR, RUNNER_ERROR).",
+                "Run a Python sw_kit script to build .SLDPRT, .SLDASM, or custom .SLDDRW files; prefer cad_drawing for automated 2D sheets. Spec-First gated: requires cad_spec_init (SPEC_GATE_BLOCKED otherwise).\nParams: kind ('part'|'assembly'|'drawing') sets SWORKS_KIND and warm-cache eviction; script receives sw_app, spec, models_dir, drawings_dir, and sw_kit builders (print() redirects to stderr); task_id overrides active task; timeout_secs (default 300) hard-kills hung workers.\nHolds .cad/sw.lock on dedicated ROT SolidWorks, deletes temp .py on success, or saves .scratch/last_failed.py on error. Returns {ok, task_id, kind, data, warnings} or {error, stderr, last_failed_script} (SPEC_GATE_BLOCKED, INVALID_PARAMS, LOCK_ERROR, RUNNER_ERROR).",
                 tool_annotations("Execute Parametric sw_kit Modeling Script", false, false, false),
                 &["kind", "script"],
                 json!({
@@ -413,7 +413,7 @@ pub fn tool_definitions() -> &'static Value {
             tool_def(
                 "cad_inspect",
                 "Inspect SolidWorks Model or Drawing Metadata",
-                "Extract read-only geometric and document metadata from an existing .SLDPRT (features, bodies, volume, bbox, concave cylindrical holes), .SLDASM (components, floating state, optional interferences), or .SLDDRW (sheets, views, dimensions, BOM rows, balloons). Open tool requiring no cad_spec_init; unlike cad_verify, it inspects one file ad hoc without evaluating spec.json tolerances or writing check reports. Acquires .cad/sw.lock and reads via the dedicated SolidWorks instance without mutating models or saving files. Returns {ok, file, data, warnings} (INVALID_PATH, FILE_NOT_FOUND, MAX_PATH_EXCEEDED, LOCK_ERROR, RUNNER_ERROR).",
+                "Read metadata from one .SLDPRT (features, bodies, volume, bbox, holes), .SLDASM (components, float state, interferences), or .SLDDRW (sheets, views, dimensions, BOM, balloons). Open tool (no cad_spec_init needed); use cad_verify to evaluate spec.json tolerances.\nParams: bare file names resolve in runs/<task_id>/{models,drawings}/ via task_id or .cad/active_task.txt, falling back to workspace root; include_interferences=true runs collision checks on .SLDASM only (no effect on .SLDPRT/.SLDDRW).\nAcquires .cad/sw.lock and reads via dedicated ROT SolidWorks without modifying or saving files. Returns {ok, file, data, warnings} (INVALID_PATH, FILE_NOT_FOUND, MAX_PATH_EXCEEDED, LOCK_ERROR, RUNNER_ERROR).",
                 tool_annotations("Inspect SolidWorks Model or Drawing Metadata", true, false, true),
                 &["file"],
                 json!({
@@ -429,7 +429,7 @@ pub fn tool_definitions() -> &'static Value {
             tool_def(
                 "cad_verify",
                 "Verify CAD Models & Drawings Against Spec",
-                "Audit all declared task parts, assemblies, and optional 2D drawings in runs/<task_id>/ against spec.json tolerances (body count, volume, bbox, 1-to-1 hole matching, component count, zero floating parts, interferences, views/dimensions/BOM/balloons); use cad_inspect instead for ad-hoc single-file metadata. Spec-First gated: requires cad_spec_init and built models first (SPEC_GATE_BLOCKED otherwise). Acquires .cad/sw.lock, reads models non-destructively via dedicated SolidWorks, writes runs/<task_id>/checks/report.{json,md}, and captures collision-highlight PNGs into images/ when interferences occur. Returns {ok, passed, task_id, interference_images, report, warnings} (SPEC_GATE_BLOCKED, VERIFY_REPORT_ERROR, LOCK_ERROR, RUNNER_ERROR).",
+                "Verify all task parts[], assemblies[], and optional drawings[] against spec.json tolerances (volume, bbox, 1-to-1 holes, zero float, interferences, views/BOM/balloons); use cad_inspect for single-file metadata. Spec-First gated: requires cad_spec_init.\nParams: task_id overrides .cad/active_task.txt; drawings[] checks run only when declared in spec.json, and geometry/drawing tolerance mismatches return passed=false with full report details rather than raising a runner error.\nHolds .cad/sw.lock on dedicated SolidWorks, writes checks/report.{json,md}, and captures collision PNGs into images/ on interference. Returns {ok, passed, task_id, interference_images, report, warnings} (SPEC_GATE_BLOCKED, VERIFY_REPORT_ERROR, LOCK_ERROR, RUNNER_ERROR).",
                 tool_annotations("Verify CAD Models & Drawings Against Spec", false, false, true),
                 &[],
                 json!({ "task_id": tid })
@@ -437,7 +437,7 @@ pub fn tool_definitions() -> &'static Value {
             tool_def(
                 "cad_render",
                 "Render Shaded 3D Model Views to PNG",
-                "Render shaded multi-view PNG snapshots (iso, front, top, right, back, left, bottom) of a .SLDPRT or .SLDASM for visual inspection; use cad_export or cad_drawing instead for 2D engineering sheets or CAD deliverables. Spec-First gated: requires an initialized task via cad_spec_init (SPEC_GATE_BLOCKED otherwise) and does not accept .SLDDRW files. Acquires .cad/sw.lock, opens the model visibly in the dedicated SolidWorks session without modifying geometry, backs up/restores UI capture preferences, and writes PNGs to runs/<task_id>/images/. Returns {ok, task_id, file, data, warnings} (SPEC_GATE_BLOCKED, INVALID_PARAMS, INVALID_PATH, FILE_NOT_FOUND, LOCK_ERROR, RUNNER_ERROR).",
+                "Render shaded multi-view PNG snapshots of a 3D .SLDPRT or .SLDASM for visual review; use cad_drawing or cad_export for 2D sheets and CAD deliverables. Spec-First gated: requires cad_spec_init (SPEC_GATE_BLOCKED otherwise).\nParams: file accepts .SLDPRT/.SLDASM only (bare names resolve in runs/<task_id>/models/; .SLDDRW is rejected); views defaults to ['iso', 'front', 'top', 'right'] when omitted; task_id overrides .cad/active_task.txt.\nHolds .cad/sw.lock, renders visibly in dedicated SolidWorks without mutating geometry, restores capture prefs, and writes <stem>_<view>.png to runs/<task_id>/images/. Returns {ok, task_id, file, data, warnings} (SPEC_GATE_BLOCKED, INVALID_PARAMS, INVALID_PATH, FILE_NOT_FOUND, LOCK_ERROR, RUNNER_ERROR).",
                 tool_annotations("Render Shaded 3D Model Views to PNG", false, false, true),
                 &["file"],
                 json!({
@@ -457,7 +457,7 @@ pub fn tool_definitions() -> &'static Value {
             tool_def(
                 "cad_export",
                 "Export 3D STEP/STL or 2D PDF/DXF/DWG/PNG",
-                "Export existing 3D .SLDPRT/.SLDASM models to AP214 step/stl (with StepCheck B-rep readback) or existing .SLDDRW sheets to pdf, 1:1 dxf/dwg, and png (with DrawingCheck); use cad_drawing to generate new .SLDDRW sheets from 3D models or cad_render for shaded 3D camera views. Dual-mode gate: 3D exports require cad_spec_init (SPEC_GATE_BLOCKED), whereas .SLDDRW exports work both in Spec tasks and standalone Spec-free. Acquires .cad/sw.lock, backs up and restores SolidWorks STEP/DXF/image preferences (.cad/sw_*_prefs_orig.json), and writes deliverables to exports/. Returns {ok, file, task_id?, data: {out_dir, exports}, warnings} (SPEC_GATE_BLOCKED, STEP_CHECK_FAILED, DRAWING_CHECK_FAILED, MAX_PATH_EXCEEDED, FILE_NOT_FOUND).",
+                "Export .SLDPRT/.SLDASM models to AP214 step/stl or existing .SLDDRW sheets to pdf, 1:1 dxf/dwg, and png; use cad_drawing to generate new .SLDDRW sheets. Dual-mode: 3D requires cad_spec_init; .SLDDRW runs Spec-linked or standalone.\nParams: formats must match file type (3D: step|stl, default ['step']; .SLDDRW: pdf|dxf|dwg|png, default ['pdf','dxf']); verify_step (default true) runs StepCheck on 3D step only; setting task_id forces Spec-gated resolution.\nHolds .cad/sw.lock, restores STEP/DXF/image prefs, runs DrawingCheck on 2D files, and writes to exports/. Returns {ok, file, task_id?, data: {out_dir, exports}, warnings} (SPEC_GATE_BLOCKED, STEP_CHECK_FAILED, DRAWING_CHECK_FAILED, MAX_PATH_EXCEEDED, FILE_NOT_FOUND).",
                 tool_annotations("Export 3D STEP/STL or 2D PDF/DXF/DWG/PNG", false, false, true),
                 &["file"],
                 json!({
@@ -482,7 +482,7 @@ pub fn tool_definitions() -> &'static Value {
             tool_def(
                 "cad_drawing",
                 "Generate 2D Engineering Drawings & Packs",
-                "Generate GB/ISO/ANSI 2D engineering drawings (.SLDDRW, pdf, 1:1 dxf/dwg, png, auto-scaled views, dimensions, BOM + AutoBalloon, and pack=true merged assembly+parts PDF) from .SLDPRT, .SLDASM, .STEP/.STP, or \"all\"; use cad_run_script(kind=\"drawing\") for custom scripts or cad_export for existing .SLDDRW files. Dual-mode: runs Spec-linked on active task models (file=\"all\" requires cad_spec_init) and standalone Spec-free on external 3D/STEP files. Acquires .cad/sw.lock, checks GBK MAX_PATH (<260 bytes), backs up/restores DXF/image preferences, writes drawings/ and exports/, and validates via DrawingCheck. Returns {ok, task_id, task_dir, data: {mode, drawings, pack_pdf}, warnings} (DRAWING_CHECK_FAILED, MAX_PATH_EXCEEDED, SPEC_GATE_BLOCKED, FILE_NOT_FOUND).",
+                "Generate GB/ISO/ANSI 2D drawings (.SLDDRW, pdf, 1:1 dxf/dwg, png, BOM, AutoBalloon) from .SLDPRT, .SLDASM, .STEP/.STP, or 'all'; use cad_export for existing .SLDDRW or cad_run_script for custom scripts. Dual-mode: Spec-linked or standalone.\nParams: file='all' or task_id requires cad_spec_init; out_dir (without task_id) forces standalone mode; pack=true on assemblies cascades part sheets, auto-enables 'pdf', and merges <id>_pack.pdf; projection follows standard unless overridden.\nHolds .cad/sw.lock, checks GBK MAX_PATH, restores DXF/image prefs, writes drawings/ and exports/, and runs DrawingCheck. Returns {ok, task_id, task_dir, data: {mode, drawings, pack_pdf}, warnings} (DRAWING_CHECK_FAILED, MAX_PATH_EXCEEDED, SPEC_GATE_BLOCKED, FILE_NOT_FOUND).",
                 tool_annotations("Generate 2D Engineering Drawings & Packs", false, false, true),
                 &["file"],
                 json!({
@@ -581,7 +581,7 @@ pub fn tool_definitions() -> &'static Value {
             tool_def(
                 "cad_finalize",
                 "Finalize CAD Task & Restore Preferences",
-                "Close task documents in SolidWorks, restore all backed-up user preferences, delete temporary runs/<task_id>/.scratch/ scripts, write the runs/<task_id>/manifest.json artifact inventory, and clear .cad/active_task.txt; use cad_session instead to recycle or stop SolidWorks mid-task without closing the active Spec gate. Spec-First gated: call at the end of a cad_spec_init workflow (SPEC_GATE_BLOCKED if uninitialized), not after standalone Spec-free cad_drawing. Destructive to .scratch/ (last_failed.py is permanently removed), acquires .cad/sw.lock, and when shutdown=true terminates only the dedicated owned SolidWorks process. Returns {ok, task_id, manifest_path, scratch_removed, active_task_cleared, shutdown, runner, warnings} (SPEC_GATE_BLOCKED, SCRATCH_CLEANUP_ERROR, MANIFEST_WRITE_ERROR).",
+                "Finalize a Spec task: close task docs, restore preferences, purge runs/<task_id>/.scratch/, write manifest.json, and clear .cad/active_task.txt; use cad_session to recycle SolidWorks mid-task. Spec-First gated: requires cad_spec_init (not needed for standalone cad_drawing).\nParams: task_id overrides .cad/active_task.txt (clearing active_task.txt only if it matches); shutdown=false (default) keeps SolidWorks warm, while shutdown=true also exits the dedicated owned SolidWorks process.\nDestructive to .scratch/ (deletes last_failed.py) under .cad/sw.lock, never touching user SolidWorks windows. Returns {ok, task_id, manifest_path, scratch_removed, active_task_cleared, shutdown, runner, warnings} (SPEC_GATE_BLOCKED, SCRATCH_CLEANUP_ERROR, MANIFEST_WRITE_ERROR).",
                 tool_annotations("Finalize CAD Task & Restore Preferences", false, true, true),
                 &[],
                 json!({

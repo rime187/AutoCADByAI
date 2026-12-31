@@ -1,6 +1,6 @@
 [package]
 name = "sworks-mcp"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Spec-First Rust MCP server and CLI for SolidWorks 2021-2026 3D CAD modeling, assembly verification, and GB/ISO/ANSI 2D engineering drawings"
 license = "MIT"
