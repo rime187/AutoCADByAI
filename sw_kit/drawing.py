@@ -44,6 +44,9 @@ GB_SCALES: tuple[tuple[int, int], ...] = (
     (1, 50),
 )
 
+# Multi-view isometric reference scale multiplier (compact enough to give >=10mm right frame breathing room)
+ISO_VIEW_SCALE_RATIO: float = 0.80
+
 DEFAULT_PART_NOTES_GB: tuple[str, ...] = (
     "1. 未注尺寸公差按 GB/T 1804-m 执行；",
     "2. 未注形位公差按 GB/T 1184-K 执行；",
@@ -281,9 +284,10 @@ def solve_sheet_layout_mm(
     has_notes: bool = True,
     dim_pad_mm: float = 13.0,
 ) -> dict[str, Any]:
-    """Compute non-overlapping view centers (mm) & note anchor on sheet, reporting fit & collisions."""
+    """Compute balanced, centered, non-overlapping view centers (mm) & note anchor on sheet."""
     w, h, _ = SHEET_SPECS_MM[sheet_size]
     margin_l, margin_r, margin_b, margin_t = 26.0, 12.0, 12.0, 12.0
+    usable_w = (w - margin_r) - margin_l
     zones = reserved_zones_mm(sheet_size, is_assembly=is_assembly, bom_rows=bom_rows, bom_height_mm=bom_height_mm)
     right_stack_top = max(z[3] for z in zones.values())
     right_stack_left = min(z[0] for z in zones.values())
@@ -298,98 +302,402 @@ def solve_sheet_layout_mm(
     sw, sh = view_sizes_mm.get("side", (0.0, 0.0))
 
     # Required gap between orthographic views exceeds 2 * dim_pad_mm so padded dimension envelopes never collide
-    gap_xy = max(32.0, 2.0 * dim_pad_mm + 8.0)
     pad = dim_pad_mm
+    base_gap = max(32.0, 2.0 * pad + 8.0)
+    sec_pad = pad * 0.8
+    det_pad = pad * 0.6
+    iso_pad = 6.0  # Iso pictorial view has no dimensions
+    # Keep iso outline comfortably clear of visible GB inner frame (w - 15mm on A3+, i.e. >= 10mm inner breathing room)
+    iso_right_clear = 13.0 if w >= 350.0 else 9.0
+    iso_right_pad_extra = max(2.0, iso_right_clear - iso_pad)
 
-    centers: dict[str, tuple[float, float]] = {}
-    boxes: dict[str, list[float]] = {}
+    def _put(
+        centers_d: dict[str, tuple[float, float]],
+        boxes_d: dict[str, list[float]],
+        key: str,
+        cx: float,
+        cy: float,
+        vw: float,
+        vh: float,
+        p: float,
+    ) -> None:
+        centers_d[key] = (round(cx, 3), round(cy, 3))
+        boxes_d[key] = [
+            round(cx - vw * 0.5 - p, 3),
+            round(cy - vh * 0.5 - p, 3),
+            round(cx + vw * 0.5 + p, 3),
+            round(cy + vh * 0.5 + p, 3),
+        ]
 
-    def _put(key: str, cx: float, cy: float, vw: float, vh: float, p: float) -> None:
-        centers[key] = (round(cx, 3), round(cy, 3))
-        boxes[key] = [round(cx - vw * 0.5 - p, 3), round(cy - vh * 0.5 - p, 3), round(cx + vw * 0.5 + p, 3), round(cy + vh * 0.5 + p, 3)]
+    def _validate(boxes_d: dict[str, list[float]]) -> list[str]:
+        errs: list[str] = []
+        for k, b in boxes_d.items():
+            max_right = (w - margin_r - iso_right_pad_extra + 1.5) if k == "iso" else (w - margin_r + 2.0)
+            if b[0] < margin_l - 2.0 or b[1] < margin_b - 2.0 or b[2] > max_right or b[3] > h - margin_t + 2.0:
+                errs.append(
+                    f"view '{k}' box {[round(v, 1) for v in b]} exceeds {sheet_size} safe frame "
+                    f"[{margin_l}, {margin_b}, {w - margin_r}, {h - margin_t}]"
+                )
+            for zk, zb in zones.items():
+                if boxes_overlap_mm(b, zb, 1.0):
+                    errs.append(f"view '{k}' overlaps {zk}")
+        keys = list(boxes_d)
+        for i in range(len(keys)):
+            for j in range(i + 1, len(keys)):
+                if boxes_overlap_mm(boxes_d[keys[i]], boxes_d[keys[j]], 1.5):
+                    errs.append(f"view '{keys[i]}' overlaps view '{keys[j]}'")
+        return errs
+
+    def _place_detail(
+        centers_d: dict[str, tuple[float, float]],
+        boxes_d: dict[str, list[float]],
+    ) -> None:
+        if not has_det:
+            return
+        det_w, det_h = view_sizes_mm["detail"]
+        aux_x = max((b[2] for b in boxes_d.values()), default=margin_l + 40.0) + 8.0
+        cands = [
+            (
+                min(w - margin_r - det_w * 0.5 - det_pad - 2.0, aux_x + det_w * 0.5 + det_pad),
+                min(h - margin_t - det_h * 0.5 - det_pad - 2.0, max(right_stack_top + 4.0 + det_h * 0.5 + det_pad, margin_b + 75.0)),
+            ),
+        ]
+        if "top" in boxes_d:
+            upper_bot = boxes_d["side"][1] if "side" in boxes_d else boxes_d["main"][1]
+            cands.append(
+                (
+                    boxes_d["top"][2] + det_w * 0.5 + det_pad + 6.0,
+                    min(upper_bot - det_h * 0.5 - det_pad - 3.0, right_stack_top + det_h * 0.5 + det_pad + 4.0),
+                )
+            )
+        chosen_det = cands[0]
+        for cdx, cdy in cands:
+            dbox = [cdx - det_w * 0.5 - det_pad, cdy - det_h * 0.5 - det_pad, cdx + det_w * 0.5 + det_pad, cdy + det_h * 0.5 + det_pad]
+            if (
+                dbox[0] >= margin_l - 1.0
+                and dbox[1] >= margin_b - 1.0
+                and dbox[2] <= w - margin_r + 1.0
+                and dbox[3] <= h - margin_t + 1.0
+                and not any(boxes_overlap_mm(dbox, zb, 1.0) for zb in zones.values())
+                and not any(boxes_overlap_mm(dbox, vb, 1.5) for vb in boxes_d.values())
+            ):
+                chosen_det = (cdx, cdy)
+                break
+        _put(centers_d, boxes_d, "detail", chosen_det[0], chosen_det[1], det_w, det_h, det_pad)
+
+    def _layout_3view(iso_mode: str) -> tuple[dict[str, tuple[float, float]], dict[str, list[float]], list[str]]:
+        c_d: dict[str, tuple[float, float]] = {}
+        b_d: dict[str, list[float]] = {}
+        col1_w = max(mw, tw)
+        upper_h = max(mh, sh if has_side else 0.0)
+        sec_extra_w = (view_sizes_mm["section"][0] + 2.0 * sec_pad + 12.0) if has_sec else 0.0
+        left_ext = col1_w * 0.5 + pad
+
+        def _right_ext(gx: float) -> float:
+            return max(col1_w * 0.5, (mw * 0.5 + gx + sw) if has_side else 0.0) + pad
+
+        def _ortho_w(gx: float) -> float:
+            return left_ext + _right_ext(gx) + sec_extra_w
+
+        def _up_dn(gy: float) -> tuple[float, float]:
+            if first_angle:
+                return upper_h * 0.5 + pad, mh * 0.5 + gy + th + pad
+            return mh * 0.5 + gy + th + pad, upper_h * 0.5 + pad
+
+        # Horizontal zone for the orthographic cluster (balanced space left for iso on the right)
+        zone_x0 = margin_l
+        if has_iso and iso_mode == "upper_right":
+            iw, _ = view_sizes_mm["iso"]
+            iso_full_w = iw + 2.0 * iso_pad
+            min_total_w = _ortho_w(base_gap) + iso_full_w + iso_right_pad_extra + 4.0
+            spare_total_x = max(0.0, usable_w - min_total_w)
+            iso_right_margin = max(iso_right_pad_extra, min(22.0, spare_total_x * 0.16))
+            iso_sep = min(14.0, max(4.0, spare_total_x * 0.10))
+            iso_reserve = iso_full_w + iso_right_margin + iso_sep
+            zone_x1 = max(zone_x0 + _ortho_w(base_gap), (w - margin_r) - iso_reserve)
+        else:
+            zone_x1 = w - margin_r
+
+        zone_w = zone_x1 - zone_x0
+        spare_x0 = max(0.0, zone_w - _ortho_w(base_gap))
+        gap_x = base_gap + (min(22.0, spare_x0 * 0.18) if has_side else 0.0)
+        min_cx = zone_x0 + left_ext
+        max_cx = max(min_cx, zone_x1 - _right_ext(gap_x) - sec_extra_w)
+
+        if has_iso and iso_mode == "lower_right":
+            iw, _ = view_sizes_mm["iso"]
+            iso_x_cap = (w - margin_r - iso_right_pad_extra) - (iw + 2.0 * iso_pad + 4.0) - (tw * 0.5 + pad)
+            if iso_x_cap >= min_cx:
+                max_cx = min(max_cx, iso_x_cap)
+        elif has_iso and iso_mode == "bottom_center":
+            iw, _ = view_sizes_mm["iso"]
+            iso_x_cap = (right_stack_left - 2.0) - (iw + 2.0 * iso_pad + 4.0) - (tw * 0.5 + pad)
+            if iso_x_cap >= min_cx:
+                max_cx = min(max_cx, iso_x_cap)
+
+        cx_main = min_cx + (max_cx - min_cx) * 0.48
+
+        # Vertical zone for the orthographic cluster
+        zone_y1 = h - margin_t
+        zone_y0 = margin_b + 4.0
+        top_max_cx = right_stack_left - 1.5 - (tw * 0.5 + pad)
+
+        if first_angle:
+            # If top view cannot fit to the left of the title block/BOM, place the ortho cluster cleanly above them
+            if top_max_cx < min_cx:
+                zone_y0 = right_stack_top + 2.0
+        else:
+            # Third-Angle: main + side are on the bottom row
+            u0, d0 = _up_dn(base_gap)
+            if (zone_y1 - (right_stack_top + 2.0)) >= (u0 + d0):
+                zone_y0 = right_stack_top + 2.0
+            else:
+                low_max_cx = right_stack_left - 1.5 - _right_ext(base_gap)
+                if low_max_cx >= min_cx:
+                    # Shrink gap_x if needed so bottom row stays left of title block/BOM
+                    max_gap_for_low = right_stack_left - 1.5 - (min_cx + mw * 0.5 + sw + pad) if has_side else gap_x
+                    gap_x = max(base_gap, min(gap_x, max_gap_for_low))
+                    low_max_cx_eff = right_stack_left - 1.5 - _right_ext(gap_x)
+                    cx_main = min_cx + max(0.0, min(max_cx, low_max_cx_eff) - min_cx) * 0.48
+
+        u0, d0 = _up_dn(base_gap)
+        avail_h = zone_y1 - zone_y0
+        spare_y0 = max(0.0, avail_h - (u0 + d0))
+        gap_y = base_gap + min(22.0, spare_y0 * 0.18)
+        up_ext, dn_ext = _up_dn(gap_y)
+        extra_y = max(0.0, avail_h - (up_ext + dn_ext))
+        # Optical vertical balance: slightly above mathematical center (46% top / 54% bottom)
+        cy_main = (zone_y1 - extra_y * 0.46) - up_ext
+        cy_top = (
+            cy_main - (mh * 0.5 + gap_y + th * 0.5)
+            if first_angle
+            else cy_main + (mh * 0.5 + gap_y + th * 0.5)
+        )
+
+        if first_angle:
+            # Guard 1: Keep bottom 'top' view clear of bottom-right title block / BOM
+            if (cy_top - th * 0.5 - pad) < right_stack_top + 1.5 and (cx_main + tw * 0.5 + pad) > right_stack_left - 1.5:
+                if top_max_cx >= min_cx:
+                    eff_max_cx = min(max_cx, top_max_cx)
+                    cx_main = min_cx + max(0.0, eff_max_cx - min_cx) * 0.48
+
+            # Guard 2: Keep 'side' view above BOM / title block when side extends past right_stack_left
+            if has_side:
+                side_pad_right = cx_main + mw * 0.5 + gap_x + sw + pad
+                side_pad_bot = cy_main - sh * 0.5 - pad
+                if side_pad_right > right_stack_left - 1.5 and side_pad_bot < right_stack_top + 2.0:
+                    need_up = (right_stack_top + 2.0) - side_pad_bot
+                    max_up = (zone_y1 - 1.0) - (cy_main + up_ext)
+                    if max_up > 0.0:
+                        shift = min(need_up, max_up)
+                        cy_main += shift
+                        cy_top += shift
+
+            # Guard 3: For fallback lower-right / bottom-center iso, lift upper row cleanly if needed
+            if has_iso and iso_mode in ("lower_right", "bottom_center"):
+                _, ih = view_sizes_mm["iso"]
+                iso_floor = (right_stack_top + 2.0) if iso_mode == "lower_right" else (margin_b + 2.0)
+                upper_row_bot = cy_main - (sh if has_side else mh) * 0.5 - pad
+                needed_bot = iso_floor + ih + 2.0 * iso_pad + 3.0
+                if upper_row_bot < needed_bot:
+                    need_up = needed_bot - upper_row_bot
+                    max_up = (zone_y1 - 1.0) - (cy_main + up_ext)
+                    if max_up > 0.0:
+                        shift = min(need_up, max_up)
+                        cy_main += shift
+                        cy_top += shift
+                        max_gap_y = base_gap + 16.0
+                        if (cy_main - mh * 0.5) - (cy_top + th * 0.5) > max_gap_y:
+                            cy_top = cy_main - (mh * 0.5 + max_gap_y + th * 0.5)
+                        top_bot_now = cy_top - th * 0.5 - pad
+                        if top_bot_now < zone_y0:
+                            cy_top += zone_y0 - top_bot_now
+                        if (cy_top - th * 0.5 - pad) < right_stack_top + 1.5 and (cx_main + tw * 0.5 + pad) > right_stack_left - 1.5:
+                            if top_max_cx >= min_cx:
+                                cx_main = min_cx + max(0.0, min(max_cx, top_max_cx) - min_cx) * 0.48
+
+        _put(c_d, b_d, "main", cx_main, cy_main, mw, mh, pad)
+        _put(c_d, b_d, "top", cx_main, cy_top, tw, th, pad)
+        if has_side:
+            cx_side = cx_main + mw * 0.5 + gap_x + sw * 0.5
+            _put(c_d, b_d, "side", cx_side, cy_main, sw, sh, pad)
+
+        if has_sec:
+            sec_w, sec_h = view_sizes_mm["section"]
+            aux_x = max(b[2] for b in b_d.values()) + 10.0
+            cx_sec = aux_x + sec_w * 0.5 + sec_pad
+            cy_sec = cy_main
+            if cx_sec + sec_w * 0.5 + sec_pad > right_stack_left - 1.5:
+                cy_sec = max(cy_sec, right_stack_top + 2.0 + sec_h * 0.5 + sec_pad)
+            cy_sec = min(cy_sec, h - margin_t - sec_h * 0.5 - sec_pad - 1.0)
+            _put(c_d, b_d, "section", cx_sec, cy_sec, sec_w, sec_h, sec_pad)
+
+        _place_detail(c_d, b_d)
+
+        if has_iso:
+            iw, ih = view_sizes_mm["iso"]
+            iso_right_limit = (w - margin_r) - iso_right_pad_extra
+            if iso_mode == "upper_right":
+                right_ortho_edge = max((b_d[k][2] for k in ("main", "side", "section", "detail") if k in b_d), default=margin_l)
+                iso_x_lo = right_ortho_edge + iw * 0.5 + iso_pad + 3.0
+                iso_x_hi = iso_right_limit - iw * 0.5 - iso_pad
+                cx_iso = max(iso_x_lo, min(iso_x_hi, (right_ortho_edge + iso_right_limit) * 0.5))
+                iso_y_lo = right_stack_top + ih * 0.5 + iso_pad + 3.0
+                iso_y_hi = h - margin_t - ih * 0.5 - iso_pad - 2.0
+                cy_iso = max(iso_y_lo, min(iso_y_hi, cy_main))
+            elif iso_mode == "lower_right":
+                x_lo = b_d["top"][2] + iw * 0.5 + iso_pad + 3.0
+                x_hi = iso_right_limit - iw * 0.5 - iso_pad
+                y_lo = right_stack_top + ih * 0.5 + iso_pad + 2.0
+                upper_bot = b_d["side"][1] if "side" in b_d else b_d["main"][1]
+                y_hi = upper_bot - ih * 0.5 - iso_pad - 2.0
+                cx_iso = (x_lo + x_hi) * 0.5 if x_hi >= x_lo else x_hi
+                cy_iso = (y_lo + y_hi) * 0.5 if y_hi >= y_lo else y_lo
+            else:
+                x_lo = b_d["top"][2] + iw * 0.5 + iso_pad + 3.0
+                x_hi = right_stack_left - iw * 0.5 - iso_pad - 2.0
+                y_lo = margin_b + ih * 0.5 + iso_pad + 2.0
+                upper_bot = b_d["side"][1] if "side" in b_d else b_d["main"][1]
+                y_hi = upper_bot - ih * 0.5 - iso_pad - 2.0
+                cx_iso = (x_lo + x_hi) * 0.5 if x_hi >= x_lo else x_hi
+                cy_iso = (y_lo + y_hi) * 0.5 if y_hi >= y_lo else y_lo
+            _put(c_d, b_d, "iso", cx_iso, cy_iso, iw, ih, iso_pad)
+
+        return c_d, b_d, _validate(b_d)
+
+    def _layout_2view(iso_mode: str) -> tuple[dict[str, tuple[float, float]], dict[str, list[float]], list[str]]:
+        c_d: dict[str, tuple[float, float]] = {}
+        b_d: dict[str, list[float]] = {}
+        row_h = max(mh, sh if has_side else 0.0) + 2.0 * pad
+        notes_top = 52.0 if has_notes else (margin_b + 4.0)
+        lower_floor = max(right_stack_top + 4.0, notes_top)
+
+        def _ortho_w(gx: float) -> float:
+            return mw + (gx + sw if has_side else 0.0) + 2.0 * pad
+
+        if iso_mode == "upper_right" and has_iso and not has_sec:
+            iw, ih = view_sizes_mm["iso"]
+            iso_full_h = ih + 2.0 * iso_pad
+            avail_h = (h - margin_t) - lower_floor
+            extra_v = max(0.0, avail_h - (row_h + iso_full_h + 4.0))
+            cy_iso = (h - margin_t) - extra_v * 0.40 - iso_full_h * 0.5
+            mid_band_hi = (cy_iso - iso_full_h * 0.5) - 4.0
+            cy_main = (lower_floor + mid_band_hi) * 0.5
+
+            spare_x0 = max(0.0, usable_w - _ortho_w(base_gap))
+            gap_x = base_gap + (min(22.0, spare_x0 * 0.18) if has_side else 0.0)
+            extra_x = max(0.0, usable_w - _ortho_w(gap_x))
+            cx_main = margin_l + pad + mw * 0.5 + extra_x * 0.48
+
+            _put(c_d, b_d, "main", cx_main, cy_main, mw, mh, pad)
+            if has_side:
+                _put(c_d, b_d, "side", cx_main + mw * 0.5 + gap_x + sw * 0.5, cy_main, sw, sh, pad)
+            _place_detail(c_d, b_d)
+
+            iso_right_pad = max(iso_right_pad_extra, min(18.0, (usable_w - (iw + 2.0 * iso_pad)) * 0.08))
+            cx_iso = max(margin_l + iw * 0.5 + iso_pad + 2.0, (w - margin_r) - iso_right_pad - iw * 0.5 - iso_pad)
+            _put(c_d, b_d, "iso", cx_iso, cy_iso, iw, ih, iso_pad)
+            return c_d, b_d, _validate(b_d)
+
+        # Primary side-by-side shaft layout: main + end centered across left/center, iso balanced on right
+        if has_iso:
+            iw, _ = view_sizes_mm["iso"]
+            iso_full_w = iw + 2.0 * iso_pad
+            min_total_w = _ortho_w(base_gap) + iso_full_w + iso_right_pad_extra + 4.0
+            spare_total_x = max(0.0, usable_w - min_total_w)
+            iso_right_margin = max(iso_right_pad_extra, min(22.0, spare_total_x * 0.16))
+            iso_sep = min(14.0, max(4.0, spare_total_x * 0.10))
+            iso_reserve = iso_full_w + iso_right_margin + iso_sep
+            zone_w = max(_ortho_w(base_gap), usable_w - iso_reserve)
+        else:
+            zone_w = usable_w
+
+        spare_x0 = max(0.0, zone_w - _ortho_w(base_gap))
+        gap_x = base_gap + (min(22.0, spare_x0 * 0.18) if has_side else 0.0)
+        extra_x = max(0.0, zone_w - _ortho_w(gap_x))
+        cx_main = margin_l + pad + mw * 0.5 + extra_x * 0.48
+
+        cy_sec: float | None = None
+        if not has_sec:
+            avail_h = (h - margin_t) - lower_floor
+            extra_y = max(0.0, avail_h - row_h)
+            cy_main = lower_floor + row_h * 0.5 + extra_y * 0.50
+        else:
+            sec_w, sec_h = view_sizes_mm["section"]
+            up_ext = max(mh, sh if has_side else 0.0) * 0.5 + pad
+            dn_ext_0 = mh * 0.5 + base_gap + sec_h + sec_pad
+            avail_h = (h - margin_t) - lower_floor
+            if up_ext + dn_ext_0 <= avail_h:
+                gap_y = base_gap + min(20.0, (avail_h - (up_ext + dn_ext_0)) * 0.18)
+                dn_ext = mh * 0.5 + gap_y + sec_h + sec_pad
+                extra_y = max(0.0, avail_h - (up_ext + dn_ext))
+                cy_main = (h - margin_t - extra_y * 0.46) - up_ext
+                cy_sec = cy_main - (mh * 0.5 + gap_y + sec_h * 0.5)
+            else:
+                # Tight sheet (e.g. hollow bushing on A4): keep main/side above title block, section left of it
+                min_cx = margin_l + pad + mw * 0.5
+                sec_max_cx = right_stack_left - 1.5 - (sec_w * 0.5 + sec_pad)
+                if sec_max_cx >= min_cx:
+                    cx_main = min(cx_main, min_cx + (sec_max_cx - min_cx) * 0.48)
+                sec_floor = margin_b + 4.0
+                avail_h2 = (h - margin_t) - sec_floor
+                gap_y = base_gap + min(16.0, max(0.0, avail_h2 - (up_ext + dn_ext_0)) * 0.18)
+                dn_ext = mh * 0.5 + gap_y + sec_h + sec_pad
+                extra_y = max(0.0, avail_h2 - (up_ext + dn_ext))
+                cy_main = (h - margin_t - extra_y * 0.46) - up_ext
+                min_cy_main = right_stack_top + 2.0 + up_ext
+                if cy_main < min_cy_main:
+                    cy_main = min(min_cy_main, h - margin_t - up_ext - 1.0)
+                cy_sec = cy_main - (mh * 0.5 + gap_y + sec_h * 0.5)
+
+        _put(c_d, b_d, "main", cx_main, cy_main, mw, mh, pad)
+        if has_side:
+            _put(c_d, b_d, "side", cx_main + mw * 0.5 + gap_x + sw * 0.5, cy_main, sw, sh, pad)
+        if has_sec and cy_sec is not None:
+            sec_w, sec_h = view_sizes_mm["section"]
+            _put(c_d, b_d, "section", cx_main, cy_sec, sec_w, sec_h, sec_pad)
+
+        _place_detail(c_d, b_d)
+
+        if has_iso:
+            iw, ih = view_sizes_mm["iso"]
+            iso_right_limit = (w - margin_r) - iso_right_pad_extra
+            right_ortho_edge = max((b_d[k][2] for k in ("main", "side", "detail") if k in b_d), default=margin_l)
+            iso_x_lo = right_ortho_edge + iw * 0.5 + iso_pad + 3.0
+            iso_x_hi = iso_right_limit - iw * 0.5 - iso_pad
+            cx_iso = max(iso_x_lo, min(iso_x_hi, (right_ortho_edge + iso_right_limit) * 0.5))
+            iso_y_lo = right_stack_top + ih * 0.5 + iso_pad + 3.0
+            iso_y_hi = h - margin_t - ih * 0.5 - iso_pad - 2.0
+            cy_iso = max(iso_y_lo, min(iso_y_hi, cy_main))
+            _put(c_d, b_d, "iso", cx_iso, cy_iso, iw, ih, iso_pad)
+
+        return c_d, b_d, _validate(b_d)
 
     if has_top:
-        col1_w = max(mw, tw)
-        # Keep bottom view clear of title block / BOM on the right if sheet is narrow (e.g. A4)
-        usable_left_w = (right_stack_left - margin_l - 8.0) if (margin_l + col1_w + 2 * pad > right_stack_left) else (w - margin_l - margin_r)
-        avail_y_low = (right_stack_top + 8.0) if (margin_l + col1_w + 2 * pad > right_stack_left) else (margin_b + (26.0 if (has_notes and sheet_size == "A4") else 4.0))
-        avail_h = (h - margin_t) - avail_y_low
-        total_ortho_h = mh + gap_xy + th + 2 * pad
-        extra_y = max(0.0, avail_h - total_ortho_h)
-        extra_x = max(0.0, min(usable_left_w, right_stack_left - margin_l) - (col1_w + (gap_xy + sw if has_side else 0.0) + 2 * pad))
-        cx_main = margin_l + pad + col1_w * 0.5 + min(22.0, extra_x * 0.25)
-        if first_angle:
-            # First-Angle: Main on top-left, Top projected directly below Main
-            cy_main = (h - margin_t) - pad - mh * 0.5 - min(18.0, extra_y * 0.28)
-            cy_top = cy_main - (mh * 0.5 + gap_xy + th * 0.5)
-        else:
-            # Third-Angle: Main on bottom-left, Top projected directly above Main
-            cy_main = avail_y_low + pad + mh * 0.5 + min(18.0, extra_y * 0.25)
-            cy_top = cy_main + (mh * 0.5 + gap_xy + th * 0.5)
-        _put("main", cx_main, cy_main, mw, mh, pad)
-        _put("top", cx_main, cy_top, tw, th, pad)
+        centers, boxes, issues = _layout_3view("upper_right")
+        if issues and has_iso and first_angle:
+            for alt_mode in ("lower_right", "bottom_center"):
+                ac, ab, ai = _layout_3view(alt_mode)
+                if not ai:
+                    centers, boxes, issues = ac, ab, ai
+                    break
     else:
-        # Axisymmetric / 2-view horizontal layout: place Main + End cleanly in upper region above title block & notes
-        lower_floor = max(right_stack_top + 10.0, 74.0 if has_notes else margin_b + 10.0)
-        avail_h = (h - margin_t) - lower_floor
-        cy_main = lower_floor + max(mh * 0.5 + pad, avail_h * 0.52)
-        total_w = mw + (gap_xy + sw if has_side else 0.0) + 2 * pad
-        avail_w = (w - margin_r - margin_l)
-        # Leave room on right for Iso view if possible
-        iso_reserve = (view_sizes_mm["iso"][0] + 24.0) if has_iso else 0.0
-        left_zone_w = max(total_w, avail_w - iso_reserve)
-        cx_main = margin_l + pad + mw * 0.5 + max(0.0, min(28.0, (left_zone_w - total_w) * 0.3))
-        _put("main", cx_main, cy_main, mw, mh, pad)
-
-    if has_side:
-        cx_side = centers["main"][0] + mw * 0.5 + gap_xy + sw * 0.5
-        _put("side", cx_side, centers["main"][1], sw, sh, pad)
-
-    # Optional Section view & Detail view slots
-    aux_x_start = max((b[2] for b in boxes.values()), default=margin_l + 40.0) + 14.0
-    if has_sec:
-        sec_w, sec_h = view_sizes_mm["section"]
-        if not has_top:
-            # Below main view
-            cy_sec = centers["main"][1] - (mh * 0.5 + gap_xy + sec_h * 0.5)
-            _put("section", centers["main"][0], cy_sec, sec_w, sec_h, pad * 0.8)
-        else:
-            cx_sec = aux_x_start + sec_w * 0.5 + pad * 0.5
-            cy_sec = max(right_stack_top + 14.0 + sec_h * 0.5, centers["main"][1] - mh * 0.3)
-            _put("section", cx_sec, cy_sec, sec_w, sec_h, pad * 0.8)
-            aux_x_start = boxes["section"][2] + 12.0
-
-    if has_det:
-        det_w, det_h = view_sizes_mm["detail"]
-        cx_det = min(w - margin_r - det_w * 0.5 - 8.0, aux_x_start + det_w * 0.5 + 8.0)
-        cy_det = max(right_stack_top + 14.0 + det_h * 0.5, margin_b + 75.0)
-        _put("detail", cx_det, cy_det, det_w, det_h, pad * 0.6)
-
-    if has_iso:
-        iw, ih = view_sizes_mm["iso"]
-        iso_pad = 6.0  # Iso pictorial view has no dimensions
-        right_ortho_edge = max((boxes[k][2] for k in ("main", "side", "section") if k in boxes), default=margin_l)
-        cx_iso = max(right_ortho_edge + iw * 0.5 + 10.0, w - margin_r - iw * 0.5 - 10.0)
-        cx_iso = min(cx_iso, w - margin_r - iw * 0.5 - 6.0)
-        cy_iso = min(h - margin_t - ih * 0.5 - 8.0, max(right_stack_top + ih * 0.5 + 10.0, (h - margin_t + right_stack_top) * 0.5))
-        # If top-right overlaps 'side', try bottom-center above notes/left of title block when available
-        cand_box = [cx_iso - iw * 0.5 - iso_pad, cy_iso - ih * 0.5 - iso_pad, cx_iso + iw * 0.5 + iso_pad, cy_iso + ih * 0.5 + iso_pad]
-        if any(boxes_overlap_mm(cand_box, boxes[k], 2.0) for k in boxes):
-            alt_cx = min(right_stack_left - iw * 0.5 - 10.0, max(boxes.get("top", [0, 0, margin_l, 0])[2] + iw * 0.5 + 12.0, cx_iso))
-            alt_cy = max(margin_b + ih * 0.5 + 10.0, right_stack_top + ih * 0.5 + 10.0)
-            alt_box = [alt_cx - iw * 0.5 - iso_pad, alt_cy - ih * 0.5 - iso_pad, alt_cx + iw * 0.5 + iso_pad, alt_cy + ih * 0.5 + iso_pad]
-            if alt_box[0] >= margin_l and alt_box[3] <= h - margin_t and not any(boxes_overlap_mm(alt_box, boxes[k], 2.0) for k in boxes):
-                cx_iso, cy_iso = alt_cx, alt_cy
-        _put("iso", cx_iso, cy_iso, iw, ih, iso_pad)
+        centers, boxes, issues = _layout_2view("right")
+        if issues and has_iso and not has_sec:
+            ac, ab, ai = _layout_2view("upper_right")
+            if not ai:
+                centers, boxes, issues = ac, ab, ai
 
     # Choose collision-free anchor (top-left x, y in mm) for "技术要求" note block (~88 x 30 mm)
     note_xy_mm: tuple[float, float] | None = None
     if has_notes:
         nw, nh = max(56.0, min(84.0, right_stack_left - (margin_l + 6.0))), 28.0
         note_cands = [
-            (28.0, 48.0),                                   # Bottom-left (ideal for axisymmetric / A4 & A3+)
-            (max(28.0, boxes.get("top", [0, 0, 28, 0])[2] + 8.0), 50.0),  # Between Top view & Title block
-            (w - 182.0, right_stack_top + nh + 6.0),        # Directly above Title block (or BOM)
+            (28.0, 48.0),                                                      # Bottom-left (ideal for A3/A2 & shafts)
+            (28.0, 40.0),                                                      # Compact bottom-left when top sits low
+            (max(28.0, boxes.get("top", [0, 0, 28, 0])[2] + 8.0), 50.0),       # Between Top view & Title block
+            (max(28.0, right_stack_left - nw - 6.0), 48.0),                    # Bottom-center left of Title block
+            (w - 182.0, right_stack_top + nh + 6.0),                           # Directly above Title block (or BOM)
         ]
         for ncx, ncy in note_cands:
             nbox = [ncx, ncy - nh, ncx + nw, ncy]
@@ -399,20 +707,6 @@ def solve_sheet_layout_mm(
                     break
         if note_xy_mm is None:
             note_xy_mm = (30.0, 42.0)
-
-    # Validate bounds & pairwise collisions across all view boxes + reserved zones
-    issues: list[str] = []
-    for k, b in boxes.items():
-        if b[0] < margin_l - 2.0 or b[1] < margin_b - 2.0 or b[2] > w - margin_r + 2.0 or b[3] > h - margin_t + 2.0:
-            issues.append(f"view '{k}' box {[round(v, 1) for v in b]} exceeds {sheet_size} safe frame [{margin_l}, {margin_b}, {w - margin_r}, {h - margin_t}]")
-        for zk, zb in zones.items():
-            if boxes_overlap_mm(b, zb, 1.0):
-                issues.append(f"view '{k}' overlaps {zk}")
-    keys = list(boxes)
-    for i in range(len(keys)):
-        for j in range(i + 1, len(keys)):
-            if boxes_overlap_mm(boxes[keys[i]], boxes[keys[j]], 1.5):
-                issues.append(f"view '{keys[i]}' overlaps view '{keys[j]}'")
 
     return {
         "fits": not issues,
@@ -515,8 +809,8 @@ def plan_initial_sheet_and_scale(
     chosen_layout = None
     for idx, (cand_sheet, cand_sc) in enumerate(ladder):
         r = cand_sc[0] / cand_sc[1]
-        # Iso view can be slightly more compact (0.85x) so it never forces an unnecessary scale drop
-        scaled = {k: (vw * (r * 0.85 if k == "iso" else r), vh * (r * 0.85 if k == "iso" else r)) for k, (vw, vh) in unscaled_views_mm.items()}
+        # Iso view uses ISO_VIEW_SCALE_RATIO (0.80x) for clean right-border breathing room without forcing scale drops
+        scaled = {k: (vw * (r * ISO_VIEW_SCALE_RATIO if k == "iso" else r), vh * (r * ISO_VIEW_SCALE_RATIO if k == "iso" else r)) for k, (vw, vh) in unscaled_views_mm.items()}
         lay = solve_sheet_layout_mm(cand_sheet, scaled, first_angle=first_angle, is_assembly=is_assembly, bom_rows=bom_rows, has_notes=has_notes)
         if lay["fits"]:
             chosen_idx, chosen_layout = idx, lay
@@ -524,7 +818,7 @@ def plan_initial_sheet_and_scale(
     if chosen_layout is None:
         cs, csc = ladder[-1]
         r = csc[0] / csc[1]
-        scaled = {k: (vw * r, vh * r) for k, (vw, vh) in unscaled_views_mm.items()}
+        scaled = {k: (vw * (r * ISO_VIEW_SCALE_RATIO if k == "iso" else r), vh * (r * ISO_VIEW_SCALE_RATIO if k == "iso" else r)) for k, (vw, vh) in unscaled_views_mm.items()}
         chosen_layout = solve_sheet_layout_mm(cs, scaled, first_angle=first_angle, is_assembly=is_assembly, bom_rows=bom_rows, has_notes=has_notes)
     return ladder[chosen_idx][0], ladder[chosen_idx][1], chosen_layout, ladder[chosen_idx:]
 
@@ -845,6 +1139,68 @@ def clean_prop_value(val: Any) -> str:
     return s
 
 
+_MASS_NUM_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)\s*(kg|g)?", re.IGNORECASE)
+
+
+def _parse_mass_kg(val: Any) -> float | None:
+    """Parse a positive mass value in kg from float or string ('0.209', '0.209 kg', '209 g')."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        fv = float(val)
+        return fv if (math.isfinite(fv) and fv > 0.0) else None
+    s = clean_prop_value(val)
+    if not s:
+        return None
+    m = _MASS_NUM_RE.search(s)
+    if m is None:
+        return None
+    fv = float(m.group(1))
+    unit = (m.group(2) or "").lower()
+    if unit == "g":
+        fv *= 0.001
+    return fv if (math.isfinite(fv) and fv > 0.0) else None
+
+
+def _format_mass_kg_num(mass_kg: float | None, fallback_raw: Any = "") -> str:
+    """Format mass in kg as a pure numeric string ('0.209') so GB BOM equations (={2}`Weight`/1) evaluate cleanly."""
+    v = _parse_mass_kg(mass_kg)
+    if v is None:
+        v = _parse_mass_kg(fallback_raw)
+    if v is None or v <= 0.0:
+        return ""
+    return f"{v:.3f}"
+
+
+def _format_bom_weight_cell(mass_kg: float) -> str:
+    """Format a positive BOM weight cell in kg (2 decimals when >= 0.01 kg, 3 decimals for tiny parts)."""
+    return f"{mass_kg:.2f}" if mass_kg >= 0.01 else f"{mass_kg:.3f}"
+
+
+def _set_bom_cell_text(tbl: Any, r: int, c: int, text: str) -> bool:
+    """Write text into an ITableAnnotation cell across COM late-binding and test stubs."""
+    sval = str(text)
+    if callable(getattr(tbl, "SetCellText", None)):
+        with suppress(Exception):
+            tbl.SetCellText(int(r), int(c), sval)
+            return True
+    ole = getattr(tbl, "_oleobj_", None)
+    if ole is not None:
+        try:
+            import pythoncom
+            with suppress(Exception):
+                dispid = ole.GetIDsOfNames("Text")
+                ole.Invoke(dispid, 0, pythoncom.DISPATCH_PROPERTYPUT, 0, int(r), int(c), sval)
+                return True
+            with suppress(Exception):
+                dispid2 = ole.GetIDsOfNames("Text2")
+                ole.Invoke(dispid2, 0, pythoncom.DISPATCH_PROPERTYPUT, 0, int(r), int(c), False, sval)
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def placeholder_replacement(key_name: str, raw_val: str, code_val: str, title_val: str, mat_val: str) -> str | None:
     """Return exact replacement ONLY for code/title/material template placeholders; never touch other fields (校核/审核/版本/etc.)."""
     if not raw_val or clean_prop_value(raw_val):
@@ -1140,6 +1496,9 @@ class DrawingBuilder:
         self._slddrt_path: str | None = None
         self._custom_template: str | None = None
         self._saved_path: str | None = None
+        self._synced_comp_stems: list[str] = []
+        self._synced_comp_masses_kg: dict[str, float] = {}
+        self._synced_tb_meta: dict[str, str] = {}
 
     def __enter__(self) -> "DrawingBuilder":
         return self
@@ -1193,6 +1552,9 @@ class DrawingBuilder:
         self.views.clear()
         self.bom_table = None
         self._saved_path = None
+        self._synced_comp_stems.clear()
+        self._synced_comp_masses_kg.clear()
+        self._synced_tb_meta.clear()
         with suppress(Exception):
             call_method(doc, "SetUserPreferenceIntegerValue", com_safe.SW_PREF_INT_UNITS_LINEAR, com_safe.SW_LENGTH_UNIT_MM)
         self.configure_sheet(sz, self.scale_pair, first_angle=self.first_angle, drwdot_used=drwdot)
@@ -1268,11 +1630,11 @@ class DrawingBuilder:
                 with suppress(Exception):
                     call_method(sheet, "SetScale", float(sc_num), float(sc_den), False, False)
 
-        # Propagate scale to existing views during reflow
+        # Propagate scale to existing views during reflow (keep pictorial iso at ISO_VIEW_SCALE_RATIO in multi-view layouts)
         ratio = sc_num / sc_den
         for key, v in self.views.items():
             if key == "detail" or key.startswith("detail_"): continue
-            v_ratio = ratio * 0.85 if (key == "iso" and len(self.views) >= 3 and self.bom_table is not None) else ratio
+            v_ratio = ratio * ISO_VIEW_SCALE_RATIO if (key == "iso" and len(self.views) >= 2) else ratio
             with suppress(Exception):
                 v.ScaleDecimal = float(v_ratio)
         with suppress(Exception):
@@ -1336,9 +1698,13 @@ class DrawingBuilder:
         if abs(rotate_rad) > 1e-6:
             with suppress(Exception): view.Angle = float(rotate_rad)
         self._apply_view_display_mode(view, display_mode)
+        eff_slot = slot_name or norm_vk
         with suppress(Exception):
-            view.ScaleDecimal = float(self.scale_pair[0] / self.scale_pair[1])
-        self.views[slot_name or norm_vk] = view
+            v_ratio = float(self.scale_pair[0] / self.scale_pair[1])
+            if eff_slot == "iso" and len(self.views) >= 1:
+                v_ratio *= ISO_VIEW_SCALE_RATIO
+            view.ScaleDecimal = v_ratio
+        self.views[eff_slot] = view
         return view
 
     def place_unfolded_view(
@@ -1499,10 +1865,38 @@ class DrawingBuilder:
                         except Exception: call_method(doc, "InsertCenterLine")
         with suppress(Exception): call_method(doc, "ClearSelection2", True)
 
-    def insert_bom_and_balloons(self, model_doc: Any = None) -> tuple[Any, int]:
+    def _refresh_drawing_live(self, top_only: bool = True) -> None:
+        """Evaluate BOM equations / linked custom properties and repaint live SolidWorks GUI."""
+        doc = self._require_doc()
+        with suppress(Exception): call_method(doc, "EditRebuild3")
+        with suppress(Exception): call_method(doc, "ForceRebuild3", bool(top_only))
+        with suppress(Exception): call_method(doc, "GraphicsRedraw2")
+
+    def _choose_balloon_layout(self, main_v: Any, requested: int | None = None) -> int:
+        """Prefer TOP perimeter balloons (clear of bottom width & left height dims); use RIGHT if top border is tight."""
+        if requested is not None:
+            return int(requested)
+        _, h_mm, _ = SHEET_SPECS_MM[self.sheet_size]
+        out = _view_outline_mm(main_v)
+        if out is not None and (h_mm - 15.0 - out[3]) < 18.0:
+            return com_safe.SW_BALLOON_LAYOUT_RIGHT
+        return com_safe.SW_BALLOON_LAYOUT_TOP
+
+    def insert_bom_and_balloons(
+        self,
+        model_doc: Any = None,
+        balloon_layout: int | None = None,
+    ) -> tuple[Any, int]:
         doc = self._require_doc()
         main_v = self._resolve_view_ref("main")
         if main_v is None: return None, 0
+        # Ensure child part custom properties (代号/名称/Material/numeric Weight) are synced BEFORE BOM creation
+        # so the live SOLIDWORKS GUI never flashes template placeholders or 0.00 weights.
+        if model_doc is not None and not self._synced_comp_masses_kg:
+            with suppress(Exception):
+                m_stem = Path(str(get_val(model_doc, "GetPathName") or get_val(model_doc, "GetTitle") or "assembly")).stem
+                self.sync_model_and_component_properties(stem=m_stem, is_assembly=True, model_doc=model_doc)
+
         w_mm, _, _ = SHEET_SPECS_MM[self.sheet_size]
         bom_tpl = ""
         with suppress(Exception):
@@ -1524,8 +1918,17 @@ class DrawingBuilder:
                 tbl = call_method(main_v, mname, *args)
                 if tbl is not None: break
         self.bom_table = tbl
+        if tbl is not None:
+            # Immediately rebuild & sanitize BOM cells (placeholders + real non-zero 单重/总重) in the live GUI
+            self._refresh_drawing_live(top_only=True)
+            self._sanitize_bom_table_placeholders(
+                comp_stems=self._synced_comp_stems,
+                comp_masses_kg=self._synced_comp_masses_kg,
+            )
+            self._refresh_drawing_live(top_only=True)
 
-        # Run AutoBalloon5 on main view (with AutoBalloon4 / AutoBalloon3 fallback)
+        # Run AutoBalloon5 along TOP (or RIGHT when top is tight) so balloons NEVER sit on bottom width dimension
+        eff_layout = self._choose_balloon_layout(main_v, requested=balloon_layout)
         vname = str(get_val(main_v, "GetName2") or "")
         balloons: list[Any] = []
         call_method(doc, "ClearSelection2", True)
@@ -1533,7 +1936,7 @@ class DrawingBuilder:
             with suppress(Exception):
                 opts = call_method(doc, "CreateAutoBalloonOptions")
                 if opts is not None:
-                    with suppress(Exception): opts.Layout = com_safe.SW_BALLOON_LAYOUT_SQUARE
+                    with suppress(Exception): opts.Layout = eff_layout
                     with suppress(Exception): opts.IgnoreMultiple = True
                     with suppress(Exception): opts.Style = com_safe.SW_BALLOON_STYLE_CIRCULAR
                     with suppress(Exception): opts.Size = com_safe.SW_BALLOON_FIT_2CHARS
@@ -1543,10 +1946,10 @@ class DrawingBuilder:
                     balloons = to_list(call_method(doc, "AutoBalloon5", opts))
             if not balloons:
                 with suppress(Exception):
-                    balloons = to_list(call_method(doc, "AutoBalloon4", com_safe.SW_BALLOON_LAYOUT_SQUARE, True, com_safe.SW_BALLOON_STYLE_CIRCULAR, com_safe.SW_BALLOON_FIT_2CHARS, com_safe.SW_BALLOON_TEXT_ITEM_NUMBER, "", com_safe.SW_BALLOON_TEXT_QUANTITY, "", "", False))
+                    balloons = to_list(call_method(doc, "AutoBalloon4", eff_layout, True, com_safe.SW_BALLOON_STYLE_CIRCULAR, com_safe.SW_BALLOON_FIT_2CHARS, com_safe.SW_BALLOON_TEXT_ITEM_NUMBER, "", com_safe.SW_BALLOON_TEXT_QUANTITY, "", "", False))
             if not balloons:
                 with suppress(Exception):
-                    balloons = to_list(call_method(doc, "AutoBalloon3", com_safe.SW_BALLOON_LAYOUT_SQUARE, True, com_safe.SW_BALLOON_STYLE_CIRCULAR, com_safe.SW_BALLOON_FIT_2CHARS, com_safe.SW_BALLOON_TEXT_ITEM_NUMBER, "", com_safe.SW_BALLOON_TEXT_QUANTITY, "", ""))
+                    balloons = to_list(call_method(doc, "AutoBalloon3", eff_layout, True, com_safe.SW_BALLOON_STYLE_CIRCULAR, com_safe.SW_BALLOON_FIT_2CHARS, com_safe.SW_BALLOON_TEXT_ITEM_NUMBER, "", com_safe.SW_BALLOON_TEXT_QUANTITY, "", ""))
         call_method(doc, "ClearSelection2", True)
         return tbl, len(balloons)
 
@@ -1914,6 +2317,22 @@ class DrawingBuilder:
                 while dd is not None:
                     dds.append(dd)
                     dd = get_val(dd, "GetNext5")
+            # Collect BOM balloon positions on this view so dimensions NEVER collide with balloons
+            balloon_pts: list[tuple[float, float]] = []
+            with suppress(Exception):
+                nt = get_val(v, "GetFirstNote")
+                while nt is not None:
+                    is_bal = False
+                    with suppress(Exception):
+                        is_bal = bool(get_val(nt, "IsBomBalloon")) or bool(get_val(nt, "HasBalloon"))
+                    if is_bal:
+                        bann = None
+                        with suppress(Exception): bann = get_val(nt, "GetAnnotation")
+                        if bann is not None:
+                            bpos = [float(c) / MM for c in to_list(get_val(bann, "GetPosition"))]
+                            if len(bpos) >= 2:
+                                balloon_pts.append((bpos[0], bpos[1]))
+                    nt = get_val(nt, "GetNext")
             placed_pts: list[tuple[float, float]] = []
             for dd in dds:
                 remove_360 = False
@@ -1962,13 +2381,22 @@ class DrawingBuilder:
                     ]
                     _, px, py = min(dists, key=lambda it: it[0])
                     moved = True
-                for _ in range(4):
-                    if not any(abs(px - ox) < 13.0 and abs(py - oy) < 6.5 for ox, oy in placed_pts):
+                for _ in range(5):
+                    hit_dim = any(abs(px - ox) < 13.0 and abs(py - oy) < 6.5 for ox, oy in placed_pts)
+                    hit_bal = any(abs(px - bx) < 16.0 and abs(py - by) < 12.0 for bx, by in balloon_pts)
+                    if not hit_dim and not hit_bal:
                         break
-                    if py <= out[1]: py -= 7.0
-                    elif py >= out[3]: py += 7.0
-                    elif px <= out[0]: px -= 9.0
-                    else: py += 7.0
+                    if hit_bal:
+                        # Push dimension cleanly past the balloon band (or outward away from view outline)
+                        if py <= out[1]: py -= 11.0
+                        elif py >= out[3]: py += 11.0
+                        elif px <= out[0]: px -= 12.0
+                        else: px += 12.0
+                    else:
+                        if py <= out[1]: py -= 7.0
+                        elif py >= out[3]: py += 7.0
+                        elif px <= out[0]: px -= 9.0
+                        else: py += 7.0
                     moved = True
                 if moved:
                     with suppress(Exception): call_method(ann, "SetPosition2", px * MM, py * MM, 0.0)
@@ -2078,11 +2506,17 @@ class DrawingBuilder:
 
     auto_dimension = annotate_smart
 
-    def _sanitize_bom_table_placeholders(self, comp_stems: Sequence[str] = ()) -> None:
-        """Replace any residual template placeholders ('“图样代号”', 'Material <not specified>') in BOM cells."""
+    def _sanitize_bom_table_placeholders(
+        self,
+        comp_stems: Sequence[str] = (),
+        comp_masses_kg: dict[str, float] | None = None,
+    ) -> None:
+        """Replace template placeholders ('“图样代号”', '“图样名称”', 'Material <not specified>') and zero weights in BOM cells."""
         tbl = self.bom_table
         if tbl is None:
             return
+        mass_lookup = {str(k).strip().lower(): float(v) for k, v in (comp_masses_kg or self._synced_comp_masses_kg).items() if v and v > 0}
+        stems_list = list(comp_stems) if comp_stems else list(self._synced_comp_stems)
         with suppress(Exception):
             rc = int(get_val(tbl, "TotalRowCount") or 0)
             cc = int(get_val(tbl, "TotalColumnCount") or 0)
@@ -2091,6 +2525,7 @@ class DrawingBuilder:
             hdr_style = int(get_val(tbl, "GetHeaderStyle") or 1)
             hdr_row = (rc - 1) if hdr_style == 2 else 0
             col_titles = [str(call_or_get(tbl, "DisplayedText", hdr_row, c) or "").strip().lower() for c in range(cc)]
+            qty_col = next((c for c, ht in enumerate(col_titles) if any(k in ht for k in ("数量", "qty", "quantity"))), -1)
             part_idx = 0
             for r in range(rc):
                 if r == hdr_row:
@@ -2100,37 +2535,79 @@ class DrawingBuilder:
                     is_part_row = int(call_method(tbl, "GetComponentsCount", r)) > 0
                 if not is_part_row:
                     continue
-                # Try reading existing valid stem from any cell in row r, else comp_stems fallback
                 row_vals = [str(call_or_get(tbl, "DisplayedText", r, c) or "").strip() for c in range(cc)]
-                fallback_stem = comp_stems[part_idx] if part_idx < len(comp_stems) else f"PART_{part_idx + 1}"
+                # Resolve row's real component stem from ITableAnnotation::GetComponents2 first, else non-placeholder cells / stems_list
+                row_comp_stems: list[str] = []
+                with suppress(Exception):
+                    for rcomp in to_list(call_method(tbl, "GetComponents2", r)):
+                        rp = str(get_val(rcomp, "GetPathName") or "")
+                        if rp:
+                            row_comp_stems.append(Path(rp).stem)
+                fallback_stem = (
+                    row_comp_stems[0]
+                    if row_comp_stems
+                    else (stems_list[part_idx] if part_idx < len(stems_list) else f"PART_{part_idx + 1}")
+                )
                 for rv in row_vals:
                     cv = clean_prop_value(rv)
-                    if cv and not cv.isdigit() and len(cv) >= 2:
-                        fallback_stem = cv
+                    if cv and not cv.isdigit() and len(cv) >= 2 and _parse_mass_kg(cv) is None:
+                        if not row_comp_stems:
+                            fallback_stem = cv
                         break
+
+                # Resolve quantity and evaluated unit mass (kg) for this BOM row
+                qty = 1
+                if qty_col >= 0:
+                    with suppress(Exception):
+                        q_parsed = int(round(float(row_vals[qty_col])))
+                        if q_parsed > 0:
+                            qty = q_parsed
+                unit_mass_kg: float | None = None
+                for cand_key in (*row_comp_stems, fallback_stem, *(clean_prop_value(rv) for rv in row_vals)):
+                    ck = str(cand_key or "").strip().lower()
+                    if ck and ck in mass_lookup:
+                        unit_mass_kg = mass_lookup[ck]
+                        break
+
                 for c in range(cc):
                     raw_cell = row_vals[c]
+                    ht = col_titles[c]
+                    is_total_wt = any(k in ht for k in ("总重", "total weight", "total mass"))
+                    is_unit_wt = (not is_total_wt) and any(k in ht for k in ("单重", "unit weight", "重量", "质量", "weight", "mass"))
+                    if is_unit_wt or is_total_wt:
+                        cur_m = _parse_mass_kg(raw_cell)
+                        if (cur_m is None or cur_m <= 0.0) and unit_mass_kg is not None and unit_mass_kg > 0.0:
+                            val_kg = (unit_mass_kg * qty) if is_total_wt else unit_mass_kg
+                            _set_bom_cell_text(tbl, r, c, _format_bom_weight_cell(val_kg))
+                        continue
                     if raw_cell and not clean_prop_value(raw_cell):
-                        ht = col_titles[c]
                         if any(k in ht for k in ("材", "mat")):
                             rep = "45钢" if self.standard == "gb" else "Steel 45"
                         elif any(k in ht for k in ("代号", "图号", "part", "no", "number")):
                             rep = fallback_stem.upper()
                         else:
                             rep = fallback_stem
-                        with suppress(Exception): setattr(tbl, "Text", rep)  # ignored if indexed property
-                        with suppress(Exception): tbl._FlagAsMethod("SetCellText")
-                        with suppress(Exception):
-                            # win32com indexed property put: _oleobj_.InvokeTypes or Text2
-                            tbl._oleobj_.Invoke(tbl._olerepr_.mapFuncs["Text"].dispid, 0, 4, 0, r, c, rep)
-                        with suppress(Exception):
-                            if not clean_prop_value(call_or_get(tbl, "DisplayedText", r, c)):
-                                import pythoncom
-                                dispid = tbl._oleobj_.GetIDsOfNames("Text")
-                                tbl._oleobj_.Invoke(dispid, 0, pythoncom.DISPATCH_PROPERTYPUT, 0, r, c, rep)
+                        _set_bom_cell_text(tbl, r, c, rep)
                 part_idx += 1
 
-    def populate_title_block_and_notes(
+    def _sanitize_template_placeholders(self, drw_no: str, title: str, mat: str) -> None:
+        """Sanitize ONLY explicit Title Block placeholder notes ('“图样代号”', '“图样名称”', 'Material <not specified>')."""
+        doc = self._require_doc()
+        with suppress(Exception):
+            call_method(doc, "EditTemplate")
+            try:
+                sv = get_val(doc, "GetFirstView")
+                nt = get_val(sv, "GetFirstNote") if sv is not None else None
+                while nt is not None:
+                    txt = str(get_val(nt, "GetText") or "").strip()
+                    rep = placeholder_replacement("", txt, drw_no, title, mat)
+                    if rep:
+                        call_method(nt, "SetText", rep)
+                    nt = get_val(nt, "GetNext")
+            finally:
+                call_method(doc, "EditSheet")
+
+    def sync_model_and_component_properties(
         self,
         stem: str,
         is_assembly: bool,
@@ -2139,9 +2616,8 @@ class DrawingBuilder:
         mass_kg: float | None = None,
         material_name: str = "",
         title_block: dict[str, Any] | None = None,
-        notes: Sequence[str] | None = None,
-        note_xy_mm: tuple[float, float] | None = None,
-    ) -> None:
+    ) -> dict[str, str]:
+        """Sync clean DrawingDoc, model_doc, and assembly child part custom properties (including numeric Weight for GB BOM)."""
         doc = self._require_doc()
         tb = dict(title_block or {})
         mp = {k: clean_prop_value(v) for k, v in (model_props or {}).items()}
@@ -2154,14 +2630,14 @@ class DrawingBuilder:
         designer = clean_prop_value(tb.get("designer")) or mp.get("Designer") or mp.get("设计") or "sworks-mcp"
         company = clean_prop_value(tb.get("company")) or mp.get("Company") or mp.get("单位") or ""
         date_str = clean_prop_value(tb.get("date")) or datetime.date.today().isoformat()
-        weight_str = f"{mass_kg:.3f} kg" if (mass_kg is not None and mass_kg > 0) else (mp.get("Weight") or mp.get("重量") or "")
+        weight_num = _format_mass_kg_num(mass_kg, mp.get("Weight") or mp.get("重量") or mp.get("单重") or "")
         scale_str = format_scale_label(*self.scale_pair)
 
         props_to_set = {
             "Title": title, "Description": title, "图名": title, "名称": title, "图样名称": title,
             "DrawingNo": drw_no, "PartNo": drw_no, "Number": drw_no, "代号": drw_no, "图号": drw_no, "图样代号": drw_no,
             "Material": mat, "材料": mat,
-            "Weight": weight_str, "Mass": weight_str, "重量": weight_str, "质量": weight_str,
+            "Weight": weight_num, "Mass": weight_num, "单重": weight_num, "重量": weight_num, "质量": weight_num,
             "Designer": designer, "DrawnBy": designer, "设计": designer, "制图": designer,
             "Date": date_str, "DrawnDate": date_str, "日期": date_str,
             "Scale": scale_str, "比例": scale_str,
@@ -2170,12 +2646,13 @@ class DrawingBuilder:
             props_to_set["Company"] = company
             props_to_set["CompanyName"] = company
             props_to_set["单位"] = company
-        # Set on DrawingDoc AND on referenced 3D model_doc (file + active config) so $PRPSHEET Title Block populates cleanly!
+        # Set on DrawingDoc AND on referenced 3D model_doc (file + active config) so $PRPSHEET Title Block & BOM populate cleanly!
         set_props(doc, props_to_set)
         if model_doc is not None:
             _set_doc_and_config_props(model_doc, props_to_set)
 
         comp_stems: list[str] = []
+        comp_masses_kg: dict[str, float] = {}
         if is_assembly and model_doc is not None:
             with suppress(Exception): call_method(model_doc, "ResolveAllLightWeightComponents", False)
             seen_cdocs: set[int] = set()
@@ -2194,36 +2671,63 @@ class DrawingBuilder:
                     c_is_part = cpath.lower().endswith(".sldprt") if cpath else True
                     c_mp = {k: clean_prop_value(v) for k, v in inspect._read_custom_properties(cdoc).items()}
                     c_mass, c_mat_raw = _read_model_mass_and_material(cdoc, is_part=c_is_part)
+                    if c_mass is None or c_mass <= 0.0:
+                        c_mass = _parse_mass_kg(c_mp.get("Weight") or c_mp.get("重量") or c_mp.get("单重") or "")
                     c_title = c_mp.get("Description") or c_mp.get("Title") or c_mp.get("图名") or c_mp.get("名称") or c_stem
                     c_no = c_mp.get("DrawingNo") or c_mp.get("PartNo") or c_mp.get("代号") or c_mp.get("图号") or c_stem.upper()
                     c_mat = clean_prop_value(c_mat_raw) or c_mp.get("Material") or c_mp.get("材料") or (("45钢" if self.standard == "gb" else "Steel 45") if c_is_part else "-")
-                    c_wt = f"{c_mass:.3f} kg" if (c_mass is not None and c_mass > 0) else (c_mp.get("Weight") or c_mp.get("重量") or "")
+                    # Pure numeric kg string so SolidWorks GB BOM equations (={2}`Weight`/1 and ={2}`Weight`*'数量') evaluate non-zero!
+                    c_wt_num = _format_mass_kg_num(c_mass)
+                    if c_mass is not None and c_mass > 0.0:
+                        for mk in (c_stem, c_no, c_title):
+                            if mk:
+                                comp_masses_kg[mk.strip().lower()] = float(c_mass)
                     _set_doc_and_config_props(cdoc, {
                         "Title": c_title, "Description": c_title, "图名": c_title, "名称": c_title, "图样名称": c_title,
                         "DrawingNo": c_no, "PartNo": c_no, "Number": c_no, "代号": c_no, "图号": c_no, "图样代号": c_no,
                         "Material": c_mat, "材料": c_mat,
-                        "Weight": c_wt, "Mass": c_wt, "重量": c_wt, "质量": c_wt,
+                        "Weight": c_wt_num, "Mass": c_wt_num, "单重": c_wt_num, "重量": c_wt_num, "质量": c_wt_num,
                         "Designer": designer, "设计": designer, "Date": date_str, "日期": date_str,
                     }, cfg_name=c_cfg)
 
-        with suppress(Exception): call_method(doc, "ForceRebuild3", False)
-        # Sanitize ONLY explicit Title Block placeholder notes ('“图样代号”', '“图样名称”', 'Material <not specified>'); never touch 校核/审核/版本/替代!
-        with suppress(Exception):
-            call_method(doc, "EditTemplate")
-            try:
-                sv = get_val(doc, "GetFirstView")
-                nt = get_val(sv, "GetFirstNote") if sv is not None else None
-                while nt is not None:
-                    txt = str(get_val(nt, "GetText") or "").strip()
-                    rep = placeholder_replacement("", txt, drw_no, title, mat)
-                    if rep:
-                        call_method(nt, "SetText", rep)
-                    nt = get_val(nt, "GetNext")
-            finally:
-                call_method(doc, "EditSheet")
-        with suppress(Exception): call_method(doc, "ForceRebuild3", False)
+        self._synced_comp_stems = comp_stems
+        self._synced_comp_masses_kg = comp_masses_kg
+        meta = {"title": title, "drw_no": drw_no, "mat": mat, "date_str": date_str, "scale_str": scale_str}
+        self._synced_tb_meta = meta
+        return meta
+
+    def populate_title_block_and_notes(
+        self,
+        stem: str,
+        is_assembly: bool,
+        model_doc: Any = None,
+        model_props: dict[str, str] | None = None,
+        mass_kg: float | None = None,
+        material_name: str = "",
+        title_block: dict[str, Any] | None = None,
+        notes: Sequence[str] | None = None,
+        note_xy_mm: tuple[float, float] | None = None,
+    ) -> None:
+        meta = self.sync_model_and_component_properties(
+            stem=stem,
+            is_assembly=is_assembly,
+            model_doc=model_doc,
+            model_props=model_props,
+            mass_kg=mass_kg,
+            material_name=material_name,
+            title_block=title_block,
+        )
+        title, drw_no, mat, date_str, scale_str = meta["title"], meta["drw_no"], meta["mat"], meta["date_str"], meta["scale_str"]
+
+        self._refresh_drawing_live(top_only=True)
+        self._sanitize_template_placeholders(drw_no=drw_no, title=title, mat=mat)
+        self._refresh_drawing_live(top_only=True)
         if is_assembly and self.bom_table is not None:
-            self._sanitize_bom_table_placeholders(comp_stems=comp_stems)
+            self._sanitize_bom_table_placeholders(
+                comp_stems=self._synced_comp_stems,
+                comp_masses_kg=self._synced_comp_masses_kg,
+            )
+            self._refresh_drawing_live(top_only=True)
 
         # Fallback summary block if running on a bare install without any .slddrt sheet format
         if not self._slddrt_path:
@@ -2458,6 +2962,19 @@ def generate_single_drawing(
         db.new_drawing(sheet_size=init_sheet, standard=standard, scale=init_scale, projection=proj_name, custom_template=template)
         slddrw_path = drawings_dir / f"{stem}.SLDDRW"
         try:
+            # Pre-sync DrawingDoc, 3D model, and assembly child component properties BEFORE placing views & BOM
+            # so live SOLIDWORKS GUI Title Block and BOM immediately evaluate real codes, names, materials, and non-zero weights!
+            pre_meta = db.sync_model_and_component_properties(
+                stem=stem,
+                is_assembly=is_asm,
+                model_doc=model_doc,
+                model_props=insp.get("properties"),
+                mass_kg=mass_kg,
+                material_name=mat_name,
+                title_block=title_block,
+            )
+            db._sanitize_template_placeholders(drw_no=pre_meta["drw_no"], title=pre_meta["title"], mat=pre_meta["mat"])
+
             centers = init_layout["centers_mm"]
             explicit_views = None if (views is None or views == "auto" or list(views) == ["auto"]) else [str(v).strip().lower() for v in views if str(v).strip() and str(v).strip().lower() != "auto"]
 

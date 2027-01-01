@@ -1430,6 +1430,360 @@ class TestDrawing2DEngineAndChecks(unittest.TestCase):
         self.assertIn(up_sheet, ("A2", "A1", "A0"))
         self.assertTrue(up_layout["fits"], up_layout["issues"])
 
+    def _assert_layout_clean_and_note_safe(self, lay: dict, pad: float = 13.0) -> dict[str, list[float]]:
+        """Assert zero layout issues, return unpadded view outlines, and verify notes avoid views/zones."""
+        self.assertTrue(lay["fits"], f"Expected clean fit, got issues: {lay['issues']}")
+        self.assertEqual(lay["issues"], [])
+        outlines: dict[str, list[float]] = {}
+        for k, b in lay["boxes_mm"].items():
+            p = 6.0 if k == "iso" else (pad * 0.8 if k == "section" else (pad * 0.6 if k == "detail" else pad))
+            outlines[k] = [b[0] + p, b[1] + p, b[2] - p, b[3] - p]
+        if lay.get("note_xy_mm") is not None:
+            nx, ny = lay["note_xy_mm"]
+            right_stack_left = min(z[0] for z in lay["reserved_mm"].values())
+            nw = max(56.0, min(84.0, right_stack_left - 32.0))
+            nbox = [nx, ny - 28.0, nx + nw, ny]
+            for zk, zb in lay["reserved_mm"].items():
+                self.assertFalse(drawing.boxes_overlap_mm(nbox, zb, 0.5), f"Note box {nbox} overlaps {zk} {zb}")
+            for vk, vb in lay["boxes_mm"].items():
+                self.assertFalse(drawing.boxes_overlap_mm(nbox, vb, 0.5), f"Note box {nbox} overlaps view '{vk}' {vb}")
+        return outlines
+
+    def test_balanced_centered_layout_prismatic_a4_a3_a2(self) -> None:
+        # 1. No-iso 3-view on A3 must sit symmetrically near sheet center (not pinned to top-left 22/18 mm caps)
+        lay_noiso = drawing.solve_sheet_layout_mm(
+            "A3", {"main": (80.0, 50.0), "top": (80.0, 50.0), "side": (50.0, 50.0)}, first_angle=True
+        )
+        out = self._assert_layout_clean_and_note_safe(lay_noiso)
+        left_m = out["main"][0] - 26.0
+        right_m = (420.0 - 12.0) - out["side"][2]
+        top_m = (297.0 - 12.0) - out["main"][3]
+        bot_m = out["top"][1] - 12.0
+        self.assertGreater(left_m, 60.0)
+        self.assertGreater(top_m, 40.0)
+        self.assertLessEqual(abs(left_m - right_m), 15.0)
+        self.assertLessEqual(abs(top_m - bot_m), 20.0)
+
+        # 2. Flanged bearing housing (110x60x90) on A3 auto-scale keeps crisp 1:1 with zero collisions & centered ortho
+        housing_uv = drawing.estimate_unscaled_view_spans_mm([110.0, 60.0, 90.0], "prismatic")
+        h_sh, h_sc, h_lay, _ = drawing.plan_initial_sheet_and_scale(housing_uv, sheet_size="A3", scale="auto", first_angle=True)
+        self.assertEqual((h_sh, h_sc), ("A3", (1, 1)))
+        h_out = self._assert_layout_clean_and_note_safe(h_lay)
+        self.assertGreater(h_out["main"][0] - 26.0, 40.0)
+        self.assertLessEqual(abs((h_out["main"][0] - 26.0) - ((420.0 - 12.0) - h_out["side"][2])), 15.0)
+
+        # 3. Spacious 1:2 on A3 and 1:1 on A2 both center cleanly with balanced margins & breathing gaps
+        for sh, sc in (("A3", "1:2"), ("A2", "1:1")):
+            s_out, sc_out, lay, _ = drawing.plan_initial_sheet_and_scale(housing_uv, sheet_size=sh, scale=sc, first_angle=True)
+            self.assertEqual(s_out, sh)
+            o = self._assert_layout_clean_and_note_safe(lay)
+            w, h = lay["width_mm"], lay["height_mm"]
+            l_m = o["main"][0] - 26.0
+            r_all = (w - 12.0) - max(v[2] for v in o.values())
+            t_m = (h - 12.0) - o["main"][3]
+            b_m = o["top"][1] - 12.0
+            self.assertGreater(l_m, 45.0)
+            self.assertGreater(t_m, 50.0)
+            self.assertLessEqual(abs(l_m - r_all), 16.0)
+            self.assertLessEqual(abs(t_m - b_m), 20.0)
+            # Modest gap breathing (> base 34 mm when sheet has spare room)
+            self.assertGreater(o["side"][0] - o["main"][2], 42.0)
+            self.assertGreater(o["main"][1] - o["top"][3], 42.0)
+
+        # 4. Small prismatic part on A4 stays clear of A4 title block with balanced vertical centering
+        small_uv = drawing.estimate_unscaled_view_spans_mm([50.0, 35.0, 30.0], "prismatic")
+        a4_sh, a4_sc, a4_lay, _ = drawing.plan_initial_sheet_and_scale(small_uv, sheet_size="A4", scale="1:1", first_angle=True)
+        self.assertEqual((a4_sh, a4_sc), ("A4", (1, 1)))
+        a4_o = self._assert_layout_clean_and_note_safe(a4_lay)
+        self.assertLessEqual(abs(((210.0 - 12.0) - a4_o["main"][3]) - (a4_o["top"][1] - 12.0)), 15.0)
+
+        # 5. Third-angle ANSI prismatic layout on A3 fits cleanly with zero overlaps
+        ansi_uv = drawing.estimate_unscaled_view_spans_mm([96.0, 62.0, 64.0], "prismatic")
+        _, _, ansi_lay, _ = drawing.plan_initial_sheet_and_scale(ansi_uv, sheet_size="A3", scale="auto", first_angle=False)
+        self._assert_layout_clean_and_note_safe(ansi_lay)
+
+    def test_balanced_centered_layout_axisymmetric_shafts_a4_a3_a2(self) -> None:
+        # 1. 5-stage keyed transmission shaft (160x48x48) fits at crisp 1:1 on A3 with main+side centered horizontally
+        shaft5_uv = drawing.estimate_unscaled_view_spans_mm([48.0, 48.0, 160.0], "axisymmetric", axis="Z")
+        s_sh, s_sc, s_lay, _ = drawing.plan_initial_sheet_and_scale(shaft5_uv, sheet_size="A3", scale="auto", first_angle=True)
+        self.assertEqual((s_sh, s_sc), ("A3", (1, 1)))
+        s_o = self._assert_layout_clean_and_note_safe(s_lay)
+        l_m = s_o["main"][0] - 26.0
+        r_ortho = (420.0 - 12.0) - s_o["side"][2]
+        self.assertGreater(l_m, 45.0, "Shaft main view must no longer be pinned by old 28 mm cap")
+        self.assertLessEqual(abs(l_m - r_ortho), 12.0)
+
+        # 2. Axisymmetric shafts across A4, A3 (1:2 & short 1:1), and A2 (1:1) center symmetrically above title block
+        for span, sh, sc in (
+            ([30.0, 30.0, 70.0], "A4", "1:1"),
+            ([30.0, 30.0, 70.0], "A3", "1:1"),
+            ([48.0, 48.0, 160.0], "A3", "1:2"),
+            ([48.0, 48.0, 160.0], "A2", "1:1"),
+        ):
+            uv = drawing.estimate_unscaled_view_spans_mm(span, "axisymmetric", axis="Z")
+            _, _, lay, _ = drawing.plan_initial_sheet_and_scale(uv, sheet_size=sh, scale=sc, first_angle=True)
+            o = self._assert_layout_clean_and_note_safe(lay)
+            w = lay["width_mm"]
+            l_margin = o["main"][0] - 26.0
+            r_all = (w - 12.0) - max(v[2] for v in o.values())
+            self.assertLessEqual(abs(l_margin - r_all), 18.0, f"{sh} {sc}: L={l_margin:.1f} vs R={r_all:.1f}")
+            if sh in ("A3", "A2"):
+                self.assertGreater(l_margin, 50.0)
+            self.assertGreater(lay["boxes_mm"]["main"][1], lay["reserved_mm"]["title_block"][3])
+
+        # 3. Hollow bushing with section view fits cleanly on both A4 and A3
+        bush_uv = drawing.estimate_unscaled_view_spans_mm([40.0, 55.0, 40.0], "axisymmetric", axis="Y")
+        bush_uv["section"] = bush_uv["main"]
+        for sh in ("A4", "A3"):
+            _, _, b_lay, _ = drawing.plan_initial_sheet_and_scale(bush_uv, sheet_size=sh, scale="auto", first_angle=True)
+            self._assert_layout_clean_and_note_safe(b_lay)
+
+    def test_balanced_centered_layout_4part_assembly_with_bom_a3_a2(self) -> None:
+        # 4-part bearing drive assembly (160x110x90, 4 BOM rows) on A3 (1:2) and A2 (1:1)
+        asm4_uv = drawing.estimate_unscaled_view_spans_mm([160.0, 110.0, 90.0], "assembly")
+        for sh, expected_sc in (("A3", (1, 2)), ("A2", (1, 1))):
+            out_sh, out_sc, lay, _ = drawing.plan_initial_sheet_and_scale(
+                asm4_uv, sheet_size=sh, scale="auto", first_angle=True, is_assembly=True, bom_rows=4
+            )
+            self.assertEqual((out_sh, out_sc), (sh, expected_sc))
+            o = self._assert_layout_clean_and_note_safe(lay)
+            w, h = lay["width_mm"], lay["height_mm"]
+            l_m = o["main"][0] - 26.0
+            r_all = (w - 12.0) - max(v[2] for v in o.values())
+            t_m = (h - 12.0) - o["main"][3]
+            b_m = o["top"][1] - 12.0
+            ortho_cy = (o["main"][3] + o["top"][1]) * 0.5
+            self.assertGreater(l_m, 30.0)
+            self.assertGreater(t_m, 45.0)
+            self.assertLessEqual(abs(l_m - r_all), 15.0)
+            self.assertLessEqual(abs(t_m - b_m), 18.0)
+            self.assertLessEqual(abs(ortho_cy - h * 0.5), 12.0)
+            # Side & iso remain strictly above 4-row BOM
+            bom_top = lay["reserved_mm"]["bom"][3]
+            self.assertGreater(lay["boxes_mm"]["side"][1], bom_top)
+            self.assertGreater(lay["boxes_mm"]["iso"][1], bom_top)
+
+        # Tall 14-row BOM assembly on A3 automatically lifts side/iso clear of BOM with zero overlaps
+        tall_bom_lay = drawing.solve_sheet_layout_mm(
+            "A3",
+            {"main": (60.0, 45.0), "top": (60.0, 40.0), "side": (40.0, 45.0), "iso": (65.0, 55.0)},
+            first_angle=True,
+            is_assembly=True,
+            bom_rows=14,
+        )
+        self._assert_layout_clean_and_note_safe(tall_bom_lay)
+        self.assertGreater(tall_bom_lay["boxes_mm"]["side"][1], tall_bom_lay["reserved_mm"]["bom"][3])
+
+    def test_iso_right_border_breathing_room_and_scale_consistency(self) -> None:
+        # Case 1 flanged bearing housing in BOTH [110,90,60] and [110,60,90] orientations + live-outline stress check
+        for span in ([110.0, 90.0, 60.0], [110.0, 60.0, 90.0]):
+            uv = drawing.estimate_unscaled_view_spans_mm(span, "prismatic")
+            sh, sc, lay, _ = drawing.plan_initial_sheet_and_scale(uv, sheet_size="A3", scale="auto", first_angle=True)
+            self.assertEqual((sh, sc), ("A3", (1, 1)))
+            out = self._assert_layout_clean_and_note_safe(lay)
+            gb_inner_right = 420.0 - 15.0  # A3 outer 10mm margin + 5mm GB zone strip
+            self.assertGreaterEqual(gb_inner_right - out["iso"][2], 10.0, f"Iso right margin too tight for {span}: {out['iso']}")
+
+        # Live SolidWorks GetOutline() stress check (112 x 118 mm iso at 1:1 on A3)
+        live_lay = drawing.solve_sheet_layout_mm(
+            "A3",
+            {"main": (110.0, 90.0), "top": (110.0, 60.0), "side": (60.0, 90.0), "iso": (112.0, 118.0)},
+            first_angle=True,
+        )
+        live_out = self._assert_layout_clean_and_note_safe(live_lay)
+        self.assertGreaterEqual((420.0 - 15.0) - live_out["iso"][2], 10.0)
+        self.assertAlmostEqual(drawing.ISO_VIEW_SCALE_RATIO, 0.80, places=2)
+
+    def test_live_bom_presync_numeric_weights_and_placeholder_sanitization(self) -> None:
+        # Pure numeric mass formatting strips ' kg' / converts ' g' so GB BOM equations (={2}`Weight`/1) evaluate non-zero
+        self.assertEqual(drawing._format_mass_kg_num(0.209), "0.209")
+        self.assertEqual(drawing._format_mass_kg_num(None, "0.525 kg"), "0.525")
+        self.assertEqual(drawing._format_mass_kg_num(None, "255 g"), "0.255")
+        self.assertEqual(drawing._format_mass_kg_num(0.0, "0.00"), "")
+
+        rebuild_log: list[str] = []
+
+        class StubCPM:
+            def __init__(self, store: dict[str, str]) -> None:
+                self.store = store
+            def GetNames(self) -> list[str]: return list(self.store.keys())
+            def Get(self, k: str) -> str: return self.store.get(k, "")
+            def Delete2(self, k: str) -> int: self.store.pop(k, None); return 0
+            def Add3(self, k: str, _t: int, v: str, _opt: int) -> int: self.store[str(k)] = str(v); return 0
+
+        class StubPartDoc:
+            def __init__(self, stem: str, mass_kg: float, mat: str, init_props: dict[str, str]) -> None:
+                self._stem = stem
+                self._mass = mass_kg
+                self._mat = mat
+                self.props = dict(init_props)
+                self.Extension = type("E", (), {
+                    "CustomPropertyManager": lambda _s, _cfg: StubCPM(self.props),
+                    "CreateMassProperty2": lambda _s: type("MP", (), {"UseSystemUnits": True, "Mass": self._mass})(),
+                })()
+            def GetConfigurationNames(self) -> list[str]: return ["Default"]
+            def GetMaterialPropertyName2(self, _cfg: str, _db: object) -> str: return self._mat
+            def GetTitle(self) -> str: return f"{self._stem}.SLDPRT"
+
+        class StubComp:
+            def __init__(self, path: str, cdoc: StubPartDoc) -> None:
+                self._path = path
+                self._cdoc = cdoc
+                self.Name2 = f"{Path(path).stem}-1"
+                self.ReferencedConfiguration = "Default"
+            def IsSuppressed(self) -> bool: return False
+            def GetPathName(self) -> str: return self._path
+            def GetModelDoc2(self) -> StubPartDoc: return self._cdoc
+
+        p_housing = StubPartDoc("flanged_bearing_housing", 0.553, "ZL104", {"代号": "“图样代号”", "名称": "“图样名称”", "Weight": "0.553 kg"})
+        p_shaft = StubPartDoc("keyed_transmission_shaft", 0.772, "40Cr", {"代号": "“图样代号”", "名称": "“图样名称”"})
+        p_base = StubPartDoc("base_plate", 1.730, "45钢", {})
+        p_cap = StubPartDoc("retainer_endcap", 0.255, "H62 Brass", {})
+        comps = [
+            StubComp(r"C:\m\flanged_bearing_housing.SLDPRT", p_housing),
+            StubComp(r"C:\m\keyed_transmission_shaft.SLDPRT", p_shaft),
+            StubComp(r"C:\m\base_plate.SLDPRT", p_base),
+            StubComp(r"C:\m\retainer_endcap.SLDPRT", p_cap),
+        ]
+
+        class StubAsmDoc:
+            def __init__(self) -> None:
+                self.props: dict[str, str] = {}
+                self.Extension = type("E", (), {"CustomPropertyManager": lambda _s, _cfg: StubCPM(self.props)})()
+            def GetPathName(self) -> str: return r"C:\m\bearing_drive_assembly.SLDASM"
+            def GetTitle(self) -> str: return "bearing_drive_assembly.SLDASM"
+            def GetConfigurationNames(self) -> list[str]: return ["Default"]
+            def ResolveAllLightWeightComponents(self, _w: bool) -> int: return 0
+            def GetComponents(self, _top: bool) -> list[StubComp]: return comps
+
+        # GB bottom-header BOM table initially flashing placeholders and 0.00 weights (including qty=2 on row 3)
+        class StubGbBomTable:
+            def __init__(self) -> None:
+                self.cells = [
+                    ["1", "“图样代号”", "“图样名称”", "1", "ZL104", "0.00", "0.00", ""],
+                    ["2", "KEYED_TRANSMISSION_SHAFT", "keyed_transmission_shaft", "1", "40Cr", "0.00", "0.00", ""],
+                    ["3", "BASE_PLATE", "base_plate", "1", "45钢", "0.00", "0.00", ""],
+                    ["4", "RETAINER_ENDCAP", "retainer_endcap", "2", "H62 Brass", "0.00", "0.00", ""],
+                    ["序号", "代号", "名称", "数量", "材料", "单重", "总重", "备注"],
+                ]
+            @property
+            def TotalRowCount(self) -> int: return len(self.cells)
+            @property
+            def TotalColumnCount(self) -> int: return len(self.cells[0])
+            def GetHeaderStyle(self) -> int: return 2
+            def GetComponentsCount(self, r: int) -> int: return 1 if r < 4 else 0
+            def GetComponents2(self, r: int) -> list[StubComp]: return [comps[r]] if r < 4 else []
+            def DisplayedText(self, r: int, c: int) -> str: return self.cells[r][c]
+            def SetCellText(self, r: int, c: int, val: str) -> None: self.cells[r][c] = str(val)
+
+        bom_tbl = StubGbBomTable()
+        seen_opts: list[int] = []
+
+        class StubMainView:
+            def GetName2(self) -> str: return "Drawing View1"
+            def GetOutline(self) -> list[float]: return [0.070, 0.175, 0.150, 0.230]
+            def InsertBomTable4(self, *_a) -> StubGbBomTable:
+                # Child properties MUST ALREADY be synced cleanly before InsertBomTable4 executes!
+                assert p_housing.props["代号"] == "FLANGED_BEARING_HOUSING"
+                assert p_housing.props["Weight"] == "0.553"
+                assert p_shaft.props["Weight"] == "0.772"
+                return bom_tbl
+
+        class StubDrwDoc:
+            def __init__(self) -> None:
+                self.props: dict[str, str] = {}
+                self.Extension = type("E", (), {
+                    "CustomPropertyManager": lambda _s, _cfg: StubCPM(self.props),
+                    "SelectByID2": lambda *_a: True,
+                })()
+            def ClearSelection2(self, _all: bool) -> None: pass
+            def EditRebuild3(self) -> bool: rebuild_log.append("EditRebuild3"); return True
+            def ForceRebuild3(self, top_only: bool) -> bool: rebuild_log.append(f"ForceRebuild3({top_only})"); return True
+            def GraphicsRedraw2(self) -> None: rebuild_log.append("GraphicsRedraw2")
+            def CreateAutoBalloonOptions(self) -> object: return type("ABO", (), {"Layout": 0})()
+            def AutoBalloon5(self, opts: object) -> list[object]:
+                seen_opts.append(int(getattr(opts, "Layout", -1)))
+                return [object(), object(), object(), object()]
+
+        db = DrawingBuilder(object(), doc=StubDrwDoc())
+        db.sheet_size = "A3"
+        db.standard = "gb"
+        db.views["main"] = StubMainView()
+        asm_doc = StubAsmDoc()
+
+        tbl, n_bal = db.insert_bom_and_balloons(model_doc=asm_doc)
+        self.assertIs(tbl, bom_tbl)
+        self.assertEqual(n_bal, 4)
+        # 1. AutoBalloon5 defaults to TOP perimeter (never colliding with bottom width dimension!)
+        self.assertEqual(seen_opts, [com_safe.SW_BALLOON_LAYOUT_TOP])
+        # 2. Live GUI rebuild + redraw executed immediately around BOM creation & sanitization
+        self.assertIn("EditRebuild3", rebuild_log)
+        self.assertIn("ForceRebuild3(True)", rebuild_log)
+        self.assertIn("GraphicsRedraw2", rebuild_log)
+        # 3. Placeholders removed and real non-zero 单重/总重 populated (including 2 * 0.255 = 0.51 for qty=2!)
+        self.assertEqual(bom_tbl.cells[0][1], "FLANGED_BEARING_HOUSING")
+        self.assertEqual(bom_tbl.cells[0][2], "flanged_bearing_housing")
+        self.assertEqual((bom_tbl.cells[0][5], bom_tbl.cells[0][6]), ("0.55", "0.55"))
+        self.assertEqual((bom_tbl.cells[1][5], bom_tbl.cells[1][6]), ("0.77", "0.77"))
+        self.assertEqual((bom_tbl.cells[2][5], bom_tbl.cells[2][6]), ("1.73", "1.73"))
+        self.assertEqual((bom_tbl.cells[3][5], bom_tbl.cells[3][6]), ("0.26", "0.51"))
+
+    def test_autoballoon_layout_right_fallback_and_balloon_aware_dimension_staggering(self) -> None:
+        # 1. When main view is very close to top border (< 18 mm below 282mm on A3), layout chooses RIGHT instead of TOP
+        db = DrawingBuilder(object(), doc=type("D", (), {"ClearSelection2": lambda s, a: None})())
+        db.sheet_size = "A3"
+        high_view = type("V", (), {"GetOutline": lambda s: [0.070, 0.210, 0.150, 0.270]})()
+        normal_view = type("V", (), {"GetOutline": lambda s: [0.070, 0.175, 0.150, 0.230]})()
+        self.assertEqual(db._choose_balloon_layout(normal_view), com_safe.SW_BALLOON_LAYOUT_TOP)
+        self.assertEqual(db._choose_balloon_layout(high_view), com_safe.SW_BALLOON_LAYOUT_RIGHT)
+
+        # 2. _clean_and_stagger_dimensions pushes a dimension annotation cleanly away from a colliding BOM balloon
+        moved_pos: list[tuple[float, float]] = []
+
+        class StubAnn:
+            def __init__(self, x_mm: float, y_mm: float) -> None:
+                self._x, self._y = x_mm * com_safe.MM, y_mm * com_safe.MM
+            def GetPosition(self) -> list[float]: return [self._x, self._y, 0.0]
+            def SetPosition2(self, x: float, y: float, _z: float) -> None:
+                self._x, self._y = x, y
+                moved_pos.append((round(x / com_safe.MM, 2), round(y / com_safe.MM, 2)))
+
+        class StubBalloonNote:
+            def __init__(self, x_mm: float, y_mm: float) -> None:
+                self._ann = StubAnn(x_mm, y_mm)
+            def IsBomBalloon(self) -> bool: return True
+            def HasBalloon(self) -> bool: return True
+            def GetAnnotation(self) -> StubAnn: return self._ann
+            def GetNext(self) -> object: return None
+
+        class StubDim:
+            def GetType(self) -> int: return com_safe.SW_DIM_PARAM_LINEAR
+            def GetSystemValue3(self, *_a) -> tuple[float]: return (0.160,)
+
+        class StubDispDim:
+            def __init__(self, x_mm: float, y_mm: float) -> None:
+                self._ann = StubAnn(x_mm, y_mm)
+            def Diametric(self) -> bool: return False
+            def GetText(self, _which: int) -> str: return ""
+            def IsHoleCallout(self) -> bool: return False
+            def GetDimension2(self, _i: int) -> StubDim: return StubDim()
+            def GetAnnotation(self) -> StubAnn: return self._ann
+            def GetNext5(self) -> object: return None
+
+        # View outline [70, 175, 150, 230]; bottom dimension initially at (110, 167) right on top of balloon at (112, 166)
+        view_with_collision = type("V", (), {
+            "GetOutline": lambda s: [0.070, 0.175, 0.150, 0.230],
+            "GetFirstDisplayDimension5": lambda s: StubDispDim(110.0, 167.0),
+            "GetFirstNote": lambda s: StubBalloonNote(112.0, 166.0),
+        })()
+        db.views["main"] = view_with_collision
+        cnt, lin_vals, _ = db._clean_and_stagger_dimensions()
+        self.assertEqual(cnt, 1)
+        self.assertIn(160.0, lin_vals)
+        self.assertTrue(moved_pos, "Dimension overlapping BOM balloon must be staggered clear")
+        final_x, final_y = moved_pos[-1]
+        self.assertGreaterEqual(abs(final_y - 166.0), 12.0, f"Dimension {(final_x, final_y)} still too close to balloon (112, 166)")
+
     def test_drawing_check_pdf_dxf_dwg_and_png(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)

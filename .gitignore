@@ -15,6 +15,9 @@ swxJRNL.*
 # External customer/vendor CAD inputs
 inbox/
 
+# Local promotional video assets and renders
+promo/
+
 # OS / IDE artifacts
 .DS_Store
 Thumbs.db
