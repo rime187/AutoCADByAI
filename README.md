@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-  <a href="https://github.com/rime187/sworks-mcp/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/Release-v0.2.1-orange.svg" alt="Release v0.2.1" /></a>
+  <a href="https://github.com/rime187/sworks-mcp/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/Release-v0.2.2-orange.svg" alt="Release v0.2.2" /></a>
   <img src="https://img.shields.io/badge/SolidWorks-2021--2026-red.svg" alt="SolidWorks 2021-2026" />
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg" alt="Platform: Windows x64" />
   <img src="https://img.shields.io/badge/MCP-Stdio%20%7C%20Streamable%20HTTP-22C55E.svg" alt="MCP: Stdio | Streamable HTTP" />
@@ -82,7 +82,7 @@ By default, `sworks.json` uses `"auto"` for `solidworks_version`, `solidworks_di
    git clone https://github.com/rime187/sworks-mcp.git
    cd sworks-mcp
    ```
-2. Download `sworks-mcp-v0.2.1-windows-x86_64.exe` from [GitHub Releases](https://github.com/rime187/sworks-mcp/releases/latest) and place it at `target\release\sworks-mcp.exe`.
+2. Download `sworks-mcp-v0.2.2-windows-x86_64.exe` from [GitHub Releases](https://github.com/rime187/sworks-mcp/releases/latest) and place it at `target\release\sworks-mcp.exe`.
 3. Verify your environment:
    ```powershell
    .\target\release\sworks-mcp.exe doctor
